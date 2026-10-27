@@ -8,7 +8,7 @@ Raynsford, and is not affiliated with or endorsed by Exfilac's author.
 
 Exfilac's last release is 1.1.4 (December 2024). Its Codeberg repository
 accepts no issues or pull requests and its GitHub repository is archived, so
-fixes cannot go upstream. Exfilac GPS starts from 1.1.4 and fixes three
+fixes cannot go upstream. Exfilac GPS starts from 1.1.4 and fixes four
 problems:
 
 1. **Photos and videos lose their location.** Android removes the GPS
@@ -26,6 +26,14 @@ problems:
    thumbnails, deleted photos and unfinished files, and logs each one as
    uploaded, skipped or failed. Exfilac GPS skips anything whose name starts
    with `.` without looking inside.
+4. **Uploads stop with "database is locked".** Exfilac runs its uploads at
+   the same time, and each one writes several rows to its database for every
+   file it checks, even a file that is already in the bucket. When two
+   uploads write at once, one can stop at "Loading configurations…" with
+   `[SQLITE_BUSY] The database file is locked`, and the log of a run over
+   thousands of photos is tens of thousands of lines saying that no upload is
+   needed. Exfilac GPS waits for the other upload's write, and a file that is
+   already in the bucket only adds to a count.
 
 The [latest release](https://github.com/ernop/exfilac-gps/releases/latest)
 has a signed APK; see [Installing](#installing).
@@ -69,6 +77,27 @@ app, so the version stays 1.1.4.
   before uploading it. Exfilac GPS reads it once, for its SHA-256 and, for a
   multi-part upload, the MD5 of each part. A file whose size changed since it
   was listed fails before anything is sent.
+- **No "database is locked" failures.** Each database transaction opens its
+  own SQLite connection, and the uploads run at the same time. Exfilac reads
+  an upload's configuration and writes its record in one transaction, and
+  SQLite fails a transaction that has read and then writes at once with
+  `SQLITE_BUSY` while another connection is writing, without waiting.
+  Exfilac's retry of busy writes never runs, because it catches the SQLite
+  driver's exception, which the database library wraps in its own. Exfilac
+  GPS reads and writes in separate transactions, waits up to 30 seconds for
+  another connection's write (Exfilac: 3 seconds), and retries a write that
+  still finds the database busy.
+- **Short upload logs.** Exfilac adds about six events to an upload's log for
+  every file it checks: "Calculating local content hash.", the local and
+  remote hashes, "Hashes and size match, no upload is required." and "File
+  has already been uploaded and so will not be uploaded again." Exfilac GPS
+  writes those steps only to the debug log, which Save Logs in Settings
+  saves. A file that is already in the bucket only adds to the upload's
+  skipped count, written at most once a second, and the log ends with one
+  line such as "2000 files have already been uploaded and so were not
+  uploaded again." A file that is uploaded or fails keeps its events,
+  starting with why it is uploaded: the bucket has no copy, or its copy has a
+  different size or hash.
 - **Notifications.** The ongoing notification shows the file being uploaded
   and the percentage of it in the bucket. When a run ends with files that did
   not upload, a notification names them. Exfilac's notification only says
@@ -78,7 +107,7 @@ app, so the version stays 1.1.4.
   settings.
 - **Version numbers.** `versionName` is upstream's plus `-gpsN`, and
   `versionCode` is upstream's × 100 + N, where N counts revisions on one
-  upstream release. The current version is 1.1.4-gps4.
+  upstream release. The current version is 1.1.4-gps5.
 - **Android 10 or later.** `minSdk` is 29 (upstream: 26), because
   `MediaStore.getMediaUri` needs it.
 
