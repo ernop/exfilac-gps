@@ -64,6 +64,8 @@ class EFS3AMZUploadResumeTest {
   private lateinit var client: S3Client
   private lateinit var bucket: String
   private val events = mutableListOf<String>()
+  private var skipped = 0
+  private var uploaded = 0
 
   /**
    * The content of a file. Every stream after the first, which is the content hash, fails when a
@@ -219,6 +221,11 @@ class EFS3AMZUploadResumeTest {
     assertEquals(listOf<String>(), this.unfinishedUploads(key))
   }
 
+  /**
+   * A file that is already in the bucket is counted as skipped and leaves no events; a file that
+   * is uploaded leaves events that say why.
+   */
+
   @Test
   fun testSmallFileIsUploadedThenSkipped() {
     val data = randomBytes(1_048_576, 5L)
@@ -227,10 +234,28 @@ class EFS3AMZUploadResumeTest {
     this.upload(key, Source(data, failAt = Long.MAX_VALUE, failures = 0))
     assertArrayEquals(data, this.download(key))
     assertEquals(sha256Of(data), this.metadataHash(key))
+    assertEquals(
+      listOf("Remote file does not exist. Upload is required.", "Uploading file."),
+      this.events
+    )
+    assertEquals(1, this.uploaded)
 
     this.events.clear()
     this.upload(key, Source(data, failAt = Long.MAX_VALUE, failures = 0))
-    assertTrue(this.events.contains("Hashes and size match, no upload is required."), this.events.toString())
+    assertEquals(listOf<String>(), this.events)
+    assertEquals(1, this.skipped)
+    assertEquals(1, this.uploaded)
+
+    val changed = randomBytes(1_048_576, 6L)
+    this.events.clear()
+    this.upload(key, Source(changed, failAt = Long.MAX_VALUE, failures = 0))
+    assertArrayEquals(changed, this.download(key))
+    assertEquals(
+      listOf("Remote file has a different size or hash. Upload is required.", "Uploading file."),
+      this.events
+    )
+    assertEquals(1, this.skipped)
+    assertEquals(2, this.uploaded)
   }
 
   private fun upload(
@@ -253,8 +278,8 @@ class EFS3AMZUploadResumeTest {
         onStatistics = { },
         onInformativeEvent = { message -> this.events.add(message) },
         onError = { },
-        onFileSkipped = { },
-        onFileSuccessfullyUploaded = { }
+        onFileSkipped = { this.skipped += 1 },
+        onFileSuccessfullyUploaded = { this.uploaded += 1 }
       )
     EFS3AMZUpload(request, EFClockMock).use { u -> u.execute() }
   }

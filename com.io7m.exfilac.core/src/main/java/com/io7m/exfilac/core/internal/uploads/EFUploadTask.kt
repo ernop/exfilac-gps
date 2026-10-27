@@ -43,6 +43,7 @@ import com.io7m.exfilac.core.EFUploadTrigger
 import com.io7m.exfilac.core.internal.EFUploadEventID
 import com.io7m.exfilac.core.internal.EFUploadEventRecord
 import com.io7m.exfilac.core.internal.EFUploadRecord
+import com.io7m.exfilac.core.internal.database.EFDatabaseBusy
 import com.io7m.exfilac.core.internal.database.EFDatabaseTransactionType
 import com.io7m.exfilac.core.internal.database.EFDatabaseType
 import com.io7m.exfilac.core.internal.database.EFQBucketListType
@@ -60,8 +61,6 @@ import com.io7m.taskrecorder.core.TRNoResult
 import com.io7m.taskrecorder.core.TRTaskRecorder
 import com.io7m.taskrecorder.core.TRTaskRecorderType
 import org.slf4j.LoggerFactory
-import org.sqlite.SQLiteErrorCode
-import org.sqlite.SQLiteException
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.net.URI
@@ -96,6 +95,8 @@ class EFUploadTask(
     AtomicBoolean(false)
   private val files =
     mutableListOf<EFContentFileType>()
+  private var recordWrittenAt =
+    System.nanoTime()
 
   private val taskRecorder: TRTaskRecorderType<TRNoResult> =
     TRTaskRecorder.create(this.logger, "Upload files.")
@@ -129,20 +130,19 @@ class EFUploadTask(
       this.checkCancelled()
       this.setRunningFromTask(0.0, null)
 
-      this.database.openTransaction()
-        .use { transaction ->
-          this.uploadRecord.set(
-            transaction.query(EFQUploadRecordCreateType::class.java)
-              .execute(
-                EFQUploadRecordCreateParameters(
-                  timeStart = this.clock.now(),
-                  uploadName = this.name,
-                  reason = this.reasonTextOf(this.reason)
-                )
+      this.doTransactionalUpdate { transaction ->
+        this.uploadRecord.set(
+          transaction.query(EFQUploadRecordCreateType::class.java)
+            .execute(
+              EFQUploadRecordCreateParameters(
+                timeStart = this.clock.now(),
+                uploadName = this.name,
+                reason = this.reasonTextOf(this.reason)
               )
-          )
-          transaction.commit()
-        }
+            )
+        )
+        transaction.commit()
+      }
 
       this.onUploadInformativeEvent(
         EFContentPath(URI.create("urn:unused"), listOf()),
@@ -272,24 +272,28 @@ class EFUploadTask(
     }
   }
 
+  /*
+   * Most files of a run are already in the bucket. They get no events of their own, only the
+   * count in the upload record, written at most once a second, and one event when the upload
+   * ends.
+   */
+
   private fun onUploadFileAlreadyUploaded(
     path: EFContentPath
   ) {
+    this.logger.debug(
+      "{}: File has already been uploaded and so will not be uploaded again.",
+      path.asS3Path()
+    )
     this.uploadRecord.getAndUpdate { r -> r.copy(filesSkipped = r.filesSkipped + 1L) }
 
-    val e = EFUploadEventRecord(
-      eventID = EFUploadEventID(ULong.MIN_VALUE),
-      uploadID = this.uploadRecord.get().id,
-      time = this.clock.now(),
-      message = "File has already been uploaded and so will not be uploaded again.",
-      file = path.asS3Path(),
-      exceptionTrace = null,
-      failed = false
-    )
-
+    val now = System.nanoTime()
+    if (now - this.recordWrittenAt < 1_000_000_000L) {
+      return
+    }
+    this.recordWrittenAt = now
     this.doTransactionalUpdate { transaction ->
       transaction.query(EFQUploadRecordUpdateType::class.java).execute(this.uploadRecord.get())
-      transaction.query(EFQUploadEventRecordAddType::class.java).execute(e)
       transaction.commit()
     }
   }
@@ -331,7 +335,7 @@ class EFUploadTask(
     path: EFContentPath,
     message: String
   ) {
-    this.logger.debug("{}", message)
+    this.logger.debug("{}: {}", path.asS3Path(), message)
 
     val e = EFUploadEventRecord(
       eventID = EFUploadEventID(ULong.MIN_VALUE),
@@ -436,6 +440,12 @@ class EFUploadTask(
       this.checkCancelled()
       this.setRunningFromTask(0.0, null)
 
+      /*
+       * The configurations are read in a transaction of their own. When a transaction that has
+       * read tries to write while another connection is writing, SQLite fails it at once with
+       * SQLITE_BUSY instead of waiting.
+       */
+
       this.doTransactionalUpdate { transaction ->
         this.checkCancelled()
 
@@ -460,13 +470,16 @@ class EFUploadTask(
         if (bConfiguration == null) {
           throw IllegalStateException("No such bucket configuration.")
         }
+      }
 
-        this.uploadRecord.getAndUpdate { r -> r.copy(bucket = bConfiguration.referenceName) }
+      val bucket = checkNotNull(this.bucketConfiguration).referenceName
+      this.uploadRecord.getAndUpdate { r -> r.copy(bucket = bucket) }
+      this.doTransactionalUpdate { transaction ->
         transaction.query(EFQUploadRecordUpdateType::class.java).execute(this.uploadRecord.get())
         transaction.commit()
-
-        step.setStepSucceeded("OK")
       }
+
+      step.setStepSucceeded("OK")
     } catch (e: Throwable) {
       step.setStepFailed(this.exceptionMessage(e), e)
       this.failed.set(true)
@@ -503,13 +516,7 @@ class EFUploadTask(
 
   private fun finish() {
     if (this.failed.get()) {
-      this.uploadRecord.getAndUpdate { r ->
-        r.copy(result = EFUploadResult.FAILED, timeEnd = this.clock.now())
-      }
-      this.doTransactionalUpdate { transaction ->
-        transaction.query(EFQUploadRecordUpdateType::class.java).execute(this.uploadRecord.get())
-        transaction.commit()
-      }
+      this.writeLastRecord(EFUploadResult.FAILED)
 
       this.taskRecorder.setTaskFailed("One or more steps failed.")
       this.onStatusChanged(
@@ -524,13 +531,7 @@ class EFUploadTask(
       return
     }
 
-    this.uploadRecord.getAndUpdate { r ->
-      r.copy(result = EFUploadResult.SUCCEEDED, timeEnd = this.clock.now())
-    }
-    this.doTransactionalUpdate { transaction ->
-      transaction.query(EFQUploadRecordUpdateType::class.java).execute(this.uploadRecord.get())
-      transaction.commit()
-    }
+    this.writeLastRecord(EFUploadResult.SUCCEEDED)
 
     this.taskRecorder.setTaskSucceeded("OK", TRNoResult.NO_RESULT)
     this.onStatusChanged(
@@ -545,14 +546,7 @@ class EFUploadTask(
 
   private fun setCancelled() {
     this.taskRecorder.setTaskSucceeded("Cancelled", TRNoResult.NO_RESULT)
-
-    this.uploadRecord.getAndUpdate { r ->
-      r.copy(result = EFUploadResult.CANCELLED, timeEnd = this.clock.now())
-    }
-    this.doTransactionalUpdate { transaction ->
-      transaction.query(EFQUploadRecordUpdateType::class.java).execute(this.uploadRecord.get())
-      transaction.commit()
-    }
+    this.writeLastRecordAfterStopping(EFUploadResult.CANCELLED)
 
     this.onStatusChanged(
       EFUploadStatusCancelled(
@@ -566,14 +560,7 @@ class EFUploadTask(
 
   private fun setFailed(e: Throwable) {
     this.taskRecorder.setTaskFailed(this.exceptionMessage(e), Optional.of(e))
-
-    this.uploadRecord.getAndUpdate { r ->
-      r.copy(result = EFUploadResult.FAILED, timeEnd = this.clock.now())
-    }
-    this.doTransactionalUpdate { transaction ->
-      transaction.query(EFQUploadRecordUpdateType::class.java).execute(this.uploadRecord.get())
-      transaction.commit()
-    }
+    this.writeLastRecordAfterStopping(EFUploadResult.FAILED)
 
     this.onStatusChanged(
       EFUploadStatusFailed(
@@ -599,6 +586,57 @@ class EFUploadTask(
     this.statusChangedSource.set(EFUploadStatusChanged())
   }
 
+  /*
+   * The last write of the record also adds the one event that counts the files that were
+   * already uploaded.
+   */
+
+  private fun writeLastRecord(
+    result: EFUploadResult
+  ) {
+    val current = this.uploadRecord.get() ?: return
+    val record = current.copy(result = result, timeEnd = this.clock.now())
+    this.uploadRecord.set(record)
+
+    val skipped = record.filesSkipped
+    this.doTransactionalUpdate { transaction ->
+      transaction.query(EFQUploadRecordUpdateType::class.java).execute(record)
+      if (skipped > 0L) {
+        transaction.query(EFQUploadEventRecordAddType::class.java).execute(
+          EFUploadEventRecord(
+            eventID = EFUploadEventID(ULong.MIN_VALUE),
+            uploadID = record.id,
+            time = this.clock.now(),
+            message = if (skipped == 1L) {
+              "1 file has already been uploaded and so was not uploaded again."
+            } else {
+              "$skipped files have already been uploaded and so were not uploaded again."
+            },
+            file = "",
+            exceptionTrace = null,
+            failed = false
+          )
+        )
+      }
+      transaction.commit()
+    }
+  }
+
+  /*
+   * A database that cannot be written must not keep a cancelled or failed upload from
+   * reporting its status.
+   */
+
+  private fun writeLastRecordAfterStopping(
+    result: EFUploadResult
+  ) {
+    try {
+      this.writeLastRecord(result)
+    } catch (e: Throwable) {
+      this.logger.error("Failed to record the end of the upload: ", e)
+    }
+  }
+
   private fun doTransactionalUpdate(
     f: (EFDatabaseTransactionType) -> Unit
   ) {
@@ -606,11 +644,11 @@ class EFUploadTask(
       try {
         this.database.openTransaction().use(f)
         return
-      } catch (e: SQLiteException) {
-        this.logger.debug("doTransactionalUpdate: ", e)
-        if (e.resultCode != SQLiteErrorCode.SQLITE_BUSY || attempt == 10) {
+      } catch (e: Exception) {
+        if (!EFDatabaseBusy.isBusy(e) || attempt == 10) {
           throw e
         }
+        this.logger.debug("doTransactionalUpdate: attempt {} found the database busy: ", attempt, e)
         Thread.sleep((Math.random() * 1_000L).roundToLong())
       }
     }

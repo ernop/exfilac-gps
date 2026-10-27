@@ -163,11 +163,11 @@ class EFS3AMZUpload(
   private fun executeUploadSimple(
     client: S3Client
   ) {
-    this.upload.onInformativeEvent("Calculating local content hash.")
+    this.logDetail("Calculating local content hash.")
     val contentSHA256 = this.localDigests(listOf()).sha256
-    this.upload.onInformativeEvent("Local content hash: $contentSHA256")
+    this.logDetail("Local content hash: $contentSHA256")
 
-    if (!this.isUploadNecessary(client, contentSHA256, recordSkipped = true)) {
+    if (!this.isUploadNecessary(client, contentSHA256, beforeUpload = true)) {
       return
     }
 
@@ -190,11 +190,11 @@ class EFS3AMZUpload(
       this.closeStreams()
     }
 
-    if (this.isUploadNecessary(client, contentSHA256, recordSkipped = false)) {
+    if (this.isUploadNecessary(client, contentSHA256, beforeUpload = false)) {
       throw IOException("After uploading, the size or hash does not match!")
     }
 
-    this.upload.onInformativeEvent("Uploading completed.")
+    this.logDetail("Uploading completed.")
     this.upload.onFileSuccessfullyUploaded()
   }
 
@@ -232,13 +232,19 @@ class EFS3AMZUpload(
     }
   }
 
+  /*
+   * Every file is checked against the bucket on every run, and most are already there, so the
+   * steps of the check only go to the log. A file that has to be uploaded gets an event that
+   * says why.
+   */
+
   private fun isUploadNecessary(
     client: S3Client,
     contentSHA256: String,
-    recordSkipped: Boolean
+    beforeUpload: Boolean
   ): Boolean {
     try {
-      this.upload.onInformativeEvent("Fetching remote content hash.")
+      this.logDetail("Fetching remote content hash.")
       val head =
         HeadObjectRequest.builder()
           .bucket(this.upload.bucket)
@@ -248,18 +254,32 @@ class EFS3AMZUpload(
       val response = client.headObject(head)
       val remoteSize = response.contentLength()
       val remoteHash = fixMetadataCase(response)[this.exfilacSHA256Header]
-      this.upload.onInformativeEvent("Remote content hash: $remoteHash")
+      this.logDetail("Remote content hash: $remoteHash")
       if (remoteHash == contentSHA256 && this.upload.size == remoteSize) {
-        this.upload.onInformativeEvent("Hashes and size match, no upload is required.")
-        if (recordSkipped) {
+        this.logDetail("Hashes and size match, no upload is required.")
+        if (beforeUpload) {
           this.upload.onFileSkipped()
         }
         return false
       }
+      this.logDetail("Remote size: $remoteSize, local size: ${this.upload.size}")
+      if (beforeUpload) {
+        this.upload.onInformativeEvent("Remote file has a different size or hash. Upload is required.")
+      }
     } catch (e: NoSuchKeyException) {
-      this.upload.onInformativeEvent("Remote file does not exist. Upload is required.")
+      if (beforeUpload) {
+        this.upload.onInformativeEvent("Remote file does not exist. Upload is required.")
+      } else {
+        this.logDetail("Remote file does not exist.")
+      }
     }
     return true
+  }
+
+  private fun logDetail(
+    message: String
+  ) {
+    this.logger.debug("{}: {}", this.upload.path, message)
   }
 
   private fun fixMetadataCase(
@@ -425,11 +445,11 @@ class EFS3AMZUpload(
         maximumChunkCount = this.maximumChunkCount
       )
 
-    this.upload.onInformativeEvent("Calculating local content hash.")
+    this.logDetail("Calculating local content hash.")
     val local = this.localDigests(chunks)
-    this.upload.onInformativeEvent("Local content hash: ${local.sha256}")
+    this.logDetail("Local content hash: ${local.sha256}")
 
-    if (!this.isUploadNecessary(client, local.sha256, recordSkipped = true)) {
+    if (!this.isUploadNecessary(client, local.sha256, beforeUpload = true)) {
       return
     }
 
@@ -524,7 +544,7 @@ class EFS3AMZUpload(
       throw e
     }
 
-    if (this.isUploadNecessary(client, local.sha256, recordSkipped = false)) {
+    if (this.isUploadNecessary(client, local.sha256, beforeUpload = false)) {
       throw IOException("After uploading, the size or hash does not match!")
     }
 
@@ -539,7 +559,7 @@ class EFS3AMZUpload(
       }
     }
 
-    this.upload.onInformativeEvent("Uploading completed.")
+    this.logDetail("Uploading completed.")
     this.upload.onFileSuccessfullyUploaded()
   }
 

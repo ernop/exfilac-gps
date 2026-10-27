@@ -24,6 +24,14 @@ public final class EFDatabaseFactory extends DSDatabaseFactory<
     LoggerFactory.getLogger(EFDatabaseFactory.class);
 
   /**
+   * Each transaction opens its own connection, and uploads run at the same time, so a write
+   * waits up to this long for another connection's write to finish before SQLite reports
+   * SQLITE_BUSY. The driver's default is three seconds.
+   */
+
+  private static final int BUSY_TIMEOUT_MILLISECONDS = 30_000;
+
+  /**
    * The main database factory.
    */
 
@@ -71,7 +79,7 @@ public final class EFDatabaseFactory extends DSDatabaseFactory<
   @Override
   protected void onAdjustSQLiteConfig(
     final SQLiteConfig config) {
-
+    config.setBusyTimeout(BUSY_TIMEOUT_MILLISECONDS);
   }
 
   @Override

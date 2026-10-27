@@ -410,21 +410,6 @@ class EFUploadServiceTest {
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Calculating local content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Local content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Fetching remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
       assertTrue(e.message.startsWith("Forbidden"))
     }
   }
@@ -485,21 +470,6 @@ class EFUploadServiceTest {
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Calculating local content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Local content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Fetching remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
       assertTrue(e.message.startsWith("Remote file does not exist"))
     }
     run {
@@ -510,28 +480,9 @@ class EFUploadServiceTest {
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Fetching remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Hashes and size match"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Uploading completed"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
       assertTrue(e.message.startsWith("File was successfully uploaded"))
     }
+    assertEquals(listOf<EFUploadEventRecord>(), events)
   }
 
   /**
@@ -591,28 +542,9 @@ class EFUploadServiceTest {
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Calculating local content hash"))
+      assertEquals("1 file has already been uploaded and so was not uploaded again.", e.message)
     }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Local content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Fetching remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Hashes and size match, no upload is required"))
-    }
+    assertEquals(listOf<EFUploadEventRecord>(), events)
   }
 
   /**
@@ -672,28 +604,9 @@ class EFUploadServiceTest {
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Calculating local content hash"))
+      assertEquals("1 file has already been uploaded and so was not uploaded again.", e.message)
     }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Local content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Fetching remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Hashes and size match, no upload is required"))
-    }
+    assertEquals(listOf<EFUploadEventRecord>(), events)
   }
 
   private fun fetchUploadRecordsAndEvents(
@@ -789,21 +702,6 @@ class EFUploadServiceTest {
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Calculating local content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Local content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Fetching remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
       assertTrue(e.message.startsWith("Remote file does not exist"))
     }
     run {
@@ -819,22 +717,22 @@ class EFUploadServiceTest {
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Uploading part 1 (Size 8388608)…"))
+      assertTrue(e.message.startsWith("Uploading part 1 of 4 (Size 8388608)…"))
     }
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Uploading part 2 (Size 8388608)…"))
+      assertTrue(e.message.startsWith("Uploading part 2 of 4 (Size 8388608)…"))
     }
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Uploading part 3 (Size 8388608)…"))
+      assertTrue(e.message.startsWith("Uploading part 3 of 4 (Size 8388608)…"))
     }
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Uploading part 4 (Size 6957299)…"))
+      assertTrue(e.message.startsWith("Uploading part 4 of 4 (Size 6957299)…"))
     }
     run {
       val e = events.removeAt(0)
@@ -844,27 +742,8 @@ class EFUploadServiceTest {
     run {
       val e = events.removeAt(0)
       logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Fetching remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Remote content hash"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Hashes and size match"))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
-      assertTrue(e.message.startsWith("Uploading completed."))
-    }
-    run {
-      val e = events.removeAt(0)
-      logger.debug("{}", e)
       assertTrue(e.message.startsWith("File was successfully uploaded."))
     }
+    assertEquals(listOf<EFUploadEventRecord>(), events)
   }
 }

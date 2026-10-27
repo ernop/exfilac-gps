@@ -58,6 +58,7 @@ import com.io7m.exfilac.core.internal.boot.EFBootS3Uploader
 import com.io7m.exfilac.core.internal.boot.EFBootServiceType
 import com.io7m.exfilac.core.internal.boot.EFBootUploads
 import com.io7m.exfilac.core.internal.database.EFBootDatabase
+import com.io7m.exfilac.core.internal.database.EFDatabaseBusy
 import com.io7m.exfilac.core.internal.database.EFDatabaseType
 import com.io7m.exfilac.core.internal.database.EFQBucketDeleteType
 import com.io7m.exfilac.core.internal.database.EFQBucketListType
@@ -85,8 +86,6 @@ import com.io7m.jmulticlose.core.ClosingResourceFailedException
 import com.io7m.taskrecorder.core.TRNoResult
 import com.io7m.taskrecorder.core.TRTaskRecorder
 import org.slf4j.LoggerFactory
-import org.sqlite.SQLiteErrorCode
-import org.sqlite.SQLiteException
 import java.io.BufferedOutputStream
 import java.io.FileOutputStream
 import java.net.URI
@@ -400,16 +399,13 @@ internal class Exfilac private constructor(
         try {
           cf.complete(f.invoke())
           return@execute
-        } catch (e: SQLiteException) {
-          logger.debug("executeDatabase: ", e)
-          if (e.resultCode != SQLiteErrorCode.SQLITE_BUSY || attempt == 10) {
-            cf.completeExceptionally(e)
-          }
-          Thread.sleep((Math.random() * 1_000L).roundToLong())
         } catch (e: Throwable) {
           logger.debug("executeDatabase: ", e)
-          cf.completeExceptionally(e)
-          return@execute
+          if (!EFDatabaseBusy.isBusy(e) || attempt == 10) {
+            cf.completeExceptionally(e)
+            return@execute
+          }
+          Thread.sleep((Math.random() * 1_000L).roundToLong())
         }
       }
     }
