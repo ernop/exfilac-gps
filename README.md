@@ -187,8 +187,7 @@ EXFILAC_TEST_S3_ENDPOINT=http://127.0.0.1:5055 ./gradlew :com.io7m.exfilac.tests
 
 ## Using it
 
-[Exfilac's user manual](https://www.io7m.com/software/exfilac/documentation/index-m.xhtml)
-applies.
+The app includes Exfilac's user manual under Settings > User Manual.
 
 Don't upload the same directory to the same bucket from both Exfilac and
 Exfilac GPS. Exfilac skips a file only when the bucket copy has the same size
