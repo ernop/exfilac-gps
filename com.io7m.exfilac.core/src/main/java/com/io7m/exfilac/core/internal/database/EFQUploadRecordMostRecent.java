@@ -82,13 +82,14 @@ public final class EFQUploadRecordMostRecent
 
       try (var rs = st.executeQuery()) {
         if (rs.next()) {
+          final var bucketName = rs.getString("upload_bucket");
           return Optional.of(
             new EFUploadRecord(
               EFUploadID.Companion.of(rs.getLong("upload_record_id")),
               timeOf(rs.getLong("upload_record_time_start")),
               timeOfNullable(rs.getLong("upload_record_time_end")),
               new EFUploadName(rs.getString("upload_name")),
-              new EFBucketReferenceName(rs.getString("upload_bucket")),
+              bucketName == null ? null : new EFBucketReferenceName(bucketName),
               rs.getString("upload_reason"),
               rs.getLong("upload_files_required"),
               rs.getLong("upload_files_skipped"),

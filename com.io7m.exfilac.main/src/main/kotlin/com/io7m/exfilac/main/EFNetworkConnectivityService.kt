@@ -22,7 +22,6 @@ import android.net.ConnectivityManager
 import android.net.ConnectivityManager.NetworkCallback
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.IBinder
 import com.io7m.exfilac.core.EFNetworkStatus.NETWORK_STATUS_CELLULAR
 import com.io7m.exfilac.core.EFNetworkStatus.NETWORK_STATUS_UNAVAILABLE
@@ -34,6 +33,15 @@ class EFNetworkConnectivityService : Service() {
 
   private val logger =
     LoggerFactory.getLogger(EFNetworkConnectivityService::class.java)
+
+  @Volatile
+  private var currentNetwork: Network? = null
+
+  @Volatile
+  private var registeredCallback: NetworkCallback? = null
+
+  @Volatile
+  private var connectivityManager: ConnectivityManager? = null
 
   companion object {
     private val isRunning =
@@ -53,13 +61,6 @@ class EFNetworkConnectivityService : Service() {
       this.logger.debug("Starting network service…")
 
       try {
-        val networkRequest =
-          NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-            .build()
-
         val networkCallback =
           object : NetworkCallback() {
             override fun onCapabilitiesChanged(
@@ -67,6 +68,10 @@ class EFNetworkConnectivityService : Service() {
               networkCapabilities: NetworkCapabilities
             ) {
               super.onCapabilitiesChanged(network, networkCapabilities)
+              if (!networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                return
+              }
+              this@EFNetworkConnectivityService.currentNetwork = network
               if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                 EFApplication.application.exfilac.networkStatusSet(NETWORK_STATUS_WIFI)
                 return
@@ -79,19 +84,25 @@ class EFNetworkConnectivityService : Service() {
 
             override fun onLost(network: Network) {
               super.onLost(network)
-              EFApplication.application.exfilac.networkStatusSet(NETWORK_STATUS_UNAVAILABLE)
+              if (network == this@EFNetworkConnectivityService.currentNetwork) {
+                this@EFNetworkConnectivityService.currentNetwork = null
+                EFApplication.application.exfilac.networkStatusSet(NETWORK_STATUS_UNAVAILABLE)
+              }
             }
 
             override fun onUnavailable() {
               super.onUnavailable()
+              this@EFNetworkConnectivityService.currentNetwork = null
               EFApplication.application.exfilac.networkStatusSet(NETWORK_STATUS_UNAVAILABLE)
             }
           }
 
-        val connectivityManager =
+        val manager =
           this.getSystemService(ConnectivityManager::class.java) as ConnectivityManager
 
-        connectivityManager.requestNetwork(networkRequest, networkCallback)
+        this.connectivityManager = manager
+        this.registeredCallback = networkCallback
+        manager.registerDefaultNetworkCallback(networkCallback)
       } catch (e: Throwable) {
         this.logger.debug("Failed to start network service: ", e)
         isRunning.set(false)
@@ -100,6 +111,23 @@ class EFNetworkConnectivityService : Service() {
       this.logger.debug("Ignoring redundant request to start network service.")
     }
     return super.onStartCommand(intent, flags, startId)
+  }
+
+  override fun onDestroy() {
+    val callback = this.registeredCallback
+    val manager = this.connectivityManager
+    this.registeredCallback = null
+    this.connectivityManager = null
+    this.currentNetwork = null
+    if (callback != null && manager != null) {
+      try {
+        manager.unregisterNetworkCallback(callback)
+      } catch (e: Throwable) {
+        this.logger.debug("Failed to unregister network callback: ", e)
+      }
+    }
+    isRunning.set(false)
+    super.onDestroy()
   }
 
   override fun onBind(intent: Intent?): IBinder? {

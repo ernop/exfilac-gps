@@ -101,7 +101,11 @@ public final class EFDatabaseFactory extends DSDatabaseFactory<
       EFQUploadRecordList.provider(),
       EFQUploadRecordMostRecent.provider(),
       EFQUploadRecordUpdate.provider(),
-      EFQUploadRecordsMarkCancelled.provider()
+      EFQUploadRecordsMarkCancelled.provider(),
+      EFQUploadedFileClear.provider(),
+      EFQUploadedFileDeletePaths.provider(),
+      EFQUploadedFileList.provider(),
+      EFQUploadedFilePutBatch.provider()
     );
   }
 }

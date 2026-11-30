@@ -34,8 +34,10 @@ import com.io7m.exfilac.core.EFUploadConfiguration
 import com.io7m.exfilac.core.EFUploadName
 import com.io7m.exfilac.core.EFUploadReason
 import com.io7m.exfilac.core.EFUploadReasonManual
+import com.io7m.exfilac.core.EFUploadReasonManualVerify
 import com.io7m.exfilac.core.EFUploadReasonTime
 import com.io7m.exfilac.core.EFUploadReasonTrigger
+import com.io7m.exfilac.core.EFUploadResult
 import com.io7m.exfilac.core.EFUploadSchedule.EVERY_EIGHT_HOURS
 import com.io7m.exfilac.core.EFUploadSchedule.EVERY_FIVE_MINUTES
 import com.io7m.exfilac.core.EFUploadSchedule.EVERY_FOUR_HOURS
@@ -49,8 +51,10 @@ import com.io7m.exfilac.core.EFUploadSchedule.EVERY_TWO_HOURS
 import com.io7m.exfilac.core.EFUploadSchedule.ONLY_MANUALLY
 import com.io7m.exfilac.core.EFUploadSchedule.ONLY_ON_TRIGGERS
 import com.io7m.exfilac.core.EFUploadStatus
+import com.io7m.exfilac.core.EFUploadStatusCancelling
 import com.io7m.exfilac.core.EFUploadStatusChanged
 import com.io7m.exfilac.core.EFUploadStatusNone
+import com.io7m.exfilac.core.EFUploadStatusRunning
 import com.io7m.exfilac.core.EFUploadTrigger
 import com.io7m.exfilac.core.ExfilacType
 import com.io7m.exfilac.core.internal.boot.EFBootContextType
@@ -72,7 +76,9 @@ import com.io7m.exfilac.core.internal.database.EFQUploadEventRecordListParameter
 import com.io7m.exfilac.core.internal.database.EFQUploadEventRecordListType
 import com.io7m.exfilac.core.internal.database.EFQUploadRecordDeleteByAgeType
 import com.io7m.exfilac.core.internal.database.EFQUploadRecordGetType
+import com.io7m.exfilac.core.internal.database.EFQUploadRecordMostRecentType
 import com.io7m.exfilac.core.internal.database.EFQUploadRecordsMarkCancelledType
+import com.io7m.exfilac.core.internal.database.EFQUploadedFileClearType
 import com.io7m.exfilac.core.internal.uploads.EFUploadServiceType
 import com.io7m.exfilac.s3_uploader.api.EFS3UploaderFactoryType
 import com.io7m.exfilac.service.api.RPServiceDirectory
@@ -99,17 +105,24 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import java.util.stream.Collectors
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.concurrent.withLock
 import kotlin.math.roundToLong
 
 internal class Exfilac private constructor(
   private val resources: CloseableCollectionType<ClosingResourceFailedException>,
   private val databaseExecutor: ExecutorService,
   private val commandExecutor: ExecutorService,
-  private val waitExecutor: ExecutorService,
+  private val waitExecutor: ScheduledExecutorService,
   private val dataDirectory: Path,
   private val cacheDirectory: Path,
   private val contentTrees: EFContentTreeFactoryType,
@@ -120,6 +133,9 @@ internal class Exfilac private constructor(
   @Volatile
   private var uploadDelayMax: Duration =
     Duration.ofMinutes(5L)
+
+  @Volatile
+  private var lastPrunedAt: OffsetDateTime? = null
 
   private val attributes =
     Attributes.create { e -> logger.debug("Uncaught attribute exception: ", e) }
@@ -137,6 +153,16 @@ internal class Exfilac private constructor(
     this.attributes.withValue(EFUploadStatusChanged())
   private val uploadsLastRan =
     ConcurrentHashMap<EFUploadName, OffsetDateTime>()
+  private val scheduleLock =
+    ReentrantLock()
+  private val pendingStarts =
+    ConcurrentHashMap<EFUploadName, ScheduledFuture<*>>()
+  private val pendingRerun =
+    ConcurrentHashMap<EFUploadName, EFUploadReason>()
+  private val viewRefreshPending =
+    AtomicBoolean(false)
+  private val lastViewRefreshNanos =
+    AtomicLong(0L)
   private val networkStatusSource: AttributeType<EFNetworkStatus> =
     this.attributes.withValue(EFNetworkStatus.NETWORK_STATUS_UNAVAILABLE)
   private val settingsSource: AttributeType<EFSettings> =
@@ -195,7 +221,7 @@ internal class Exfilac private constructor(
         }
 
       val waitExecutor =
-        Executors.newCachedThreadPool { r ->
+        Executors.newSingleThreadScheduledExecutor { r ->
           val thread = Thread(r)
           thread.priority = Thread.MIN_PRIORITY
           thread.name = "com.io7m.exfilac.wait"
@@ -204,7 +230,7 @@ internal class Exfilac private constructor(
 
       resources.add(AutoCloseable { databaseExecutor.shutdown() })
       resources.add(AutoCloseable { commandExecutor.shutdown() })
-      resources.add(AutoCloseable { waitExecutor.shutdown() })
+      resources.add(AutoCloseable { waitExecutor.shutdownNow() })
 
       val controller = Exfilac(
         resources = resources,
@@ -290,25 +316,46 @@ internal class Exfilac private constructor(
 
   private fun onUploadStatusChanged() {
     val currentlyViewedOpt = this.uploadViewRecord.get()
-    if (currentlyViewedOpt.isPresent) {
-      val currentlyViewed = currentlyViewedOpt.get()
-      this.executeDatabase {
-        this.database?.openTransaction()?.use { t ->
-          this.uploadViewRecordSource.set(
-            t.query(EFQUploadRecordGetType::class.java)
-              .execute(currentlyViewed.id)
-          )
-          this.uploadViewEventsSource.set(
-            t.query(EFQUploadEventRecordListType::class.java)
-              .execute(
-                EFQUploadEventRecordListParameters(
-                  upload = currentlyViewed.id,
-                  timeStart = currentlyViewed.timeStart,
-                  limit = Integer.MAX_VALUE
+    if (!currentlyViewedOpt.isPresent) {
+      return
+    }
+    val currentlyViewed = currentlyViewedOpt.get()
+    val statusNow = this.uploadService?.status(currentlyViewed.configuration)
+    val isRunning =
+      statusNow is EFUploadStatusRunning || statusNow is EFUploadStatusCancelling
+    val nowNanos = System.nanoTime()
+    if (isRunning && nowNanos - this.lastViewRefreshNanos.get() < 500_000_000L) {
+      return
+    }
+    if (!this.viewRefreshPending.compareAndSet(false, true)) {
+      return
+    }
+
+    this.executeDatabase {
+      try {
+        this.lastViewRefreshNanos.set(System.nanoTime())
+        val current = this.uploadViewRecord.get()
+        if (current.isPresent) {
+          val rec = current.get()
+          this.database?.openTransaction()?.use { t ->
+            this.uploadViewRecordSource.set(
+              t.query(EFQUploadRecordGetType::class.java)
+                .execute(rec.id)
+            )
+            this.uploadViewEventsSource.set(
+              t.query(EFQUploadEventRecordListType::class.java)
+                .execute(
+                  EFQUploadEventRecordListParameters(
+                    upload = rec.id,
+                    timeStart = rec.timeStart,
+                    limit = Integer.MAX_VALUE
+                  )
                 )
-              )
-          )
+            )
+          }
         }
+      } finally {
+        this.viewRefreshPending.set(false)
       }
     }
   }
@@ -325,9 +372,11 @@ internal class Exfilac private constructor(
         }
 
         try {
+          val now = this.clock.now()
           transaction.query(EFQUploadRecordDeleteByAgeType::class.java)
-            .execute(this.clock.now().minusDays(7L))
+            .execute(now.minusDays(7L))
           transaction.commit()
+          this.lastPrunedAt = now
         } catch (e: Exception) {
           logger.debug("Delete old uploads: ", e)
         }
@@ -342,10 +391,24 @@ internal class Exfilac private constructor(
         }
 
         try {
-          this.uploadsSource.set(
+          val uploadsList =
             transaction.query(EFQUploadConfigurationListType::class.java)
-              .execute(DDatabaseUnit.UNIT),
-          )
+              .execute(DDatabaseUnit.UNIT)
+          this.uploadsSource.set(uploadsList)
+
+          for (upload in uploadsList) {
+            try {
+              transaction.query(EFQUploadRecordMostRecentType::class.java)
+                .execute(upload.name)
+                .ifPresent { rec ->
+                  if (rec.result == EFUploadResult.SUCCEEDED) {
+                    this.uploadsLastRan[upload.name] = rec.timeEnd ?: rec.timeStart
+                  }
+                }
+            } catch (e: Exception) {
+              logger.debug("Last run lookup for {}: ", upload.name.value, e)
+            }
+          }
         } catch (e: Exception) {
           logger.debug("Upload list: ", e)
         }
@@ -413,6 +476,13 @@ internal class Exfilac private constructor(
   }
 
   override fun close() {
+    this.scheduleLock.withLock {
+      for (entry in this.pendingStarts) {
+        entry.value.cancel(false)
+      }
+      this.pendingStarts.clear()
+      this.pendingRerun.clear()
+    }
     this.resources.close()
   }
 
@@ -600,32 +670,93 @@ internal class Exfilac private constructor(
     return this.uploadService?.status(name) ?: EFUploadStatusNone(name, null)
   }
 
+  private fun executeAndCompleteUpload(
+    name: EFUploadName,
+    reason: EFUploadReason,
+    targetFuture: CompletableFuture<Unit>
+  ) {
+    val service = this.uploadService
+    if (service == null) {
+      targetFuture.complete(Unit)
+      return
+    }
+    service.upload(name, reason).whenComplete { _, error ->
+      this.uploadsLastRan[name] = this.clock.now()
+      if (error == null) {
+        targetFuture.complete(Unit)
+      } else {
+        targetFuture.completeExceptionally(error)
+      }
+      val rerunReason =
+        this.scheduleLock.withLock {
+          this.pendingRerun.remove(name)
+        }
+      if (rerunReason != null) {
+        this.uploadStart(name, this.randomDelay(), rerunReason)
+      }
+    }
+  }
+
+  private fun randomDelay(): Duration {
+    return Duration.ofMillis(
+      Math.max(1L, (Math.random() * this.uploadDelayMax.toMillis()).roundToLong())
+    )
+  }
+
   override fun uploadStart(
     name: EFUploadName,
     delay: Duration,
     reason: EFUploadReason
   ): CompletableFuture<*> {
-    val waitFuture: CompletableFuture<Unit> = CompletableFuture<Unit>()
-    this.waitExecutor.execute {
-      try {
-        val ms = Math.max(delay.toMillis(), 1L)
-        waitFuture.complete(Thread.sleep(ms))
-      } catch (e: Throwable) {
-        waitFuture.complete(Unit)
+    val immediate =
+      reason == EFUploadReasonManual ||
+        reason == EFUploadReasonManualVerify ||
+        delay <= Duration.ZERO
+
+    return this.scheduleLock.withLock {
+      if (immediate) {
+        this.pendingStarts.remove(name)?.cancel(false)
+        this.pendingRerun.remove(name)
+        val runFuture = CompletableFuture<Unit>()
+        this.executeAndCompleteUpload(name, reason, runFuture)
+        return@withLock runFuture
       }
+
+      val statusNow = this.uploadService?.status(name)
+      if (statusNow is EFUploadStatusRunning || statusNow is EFUploadStatusCancelling) {
+        if (reason is EFUploadReasonTrigger && reason.trigger == EFUploadTrigger.TRIGGER_WHEN_PHOTO_TAKEN) {
+          this.pendingRerun[name] = reason
+        }
+        return@withLock CompletableFuture.completedFuture(Unit)
+      }
+
+      if (this.pendingStarts.containsKey(name)) {
+        return@withLock CompletableFuture.completedFuture(Unit)
+      }
+
+      val runFuture = CompletableFuture<Unit>()
+      val ms = Math.max(delay.toMillis(), 1L)
+      val scheduled =
+        this.waitExecutor.schedule(
+          {
+            this.scheduleLock.withLock {
+              this.pendingStarts.remove(name)
+            }
+            this.executeAndCompleteUpload(name, reason, runFuture)
+          },
+          ms,
+          TimeUnit.MILLISECONDS
+        )
+      this.pendingStarts[name] = scheduled
+      runFuture
     }
-
-    val uploadFuture: CompletableFuture<Unit> =
-      waitFuture.thenCompose {
-        this.uploadService?.upload(name, reason)
-          ?: CompletableFuture.completedFuture(Unit)
-      }
-
-    uploadFuture.thenRun { this.uploadsLastRan[name] = this.clock.now() }
-    return uploadFuture
   }
 
   override fun uploadCancel(name: EFUploadName) {
+    this.scheduleLock.withLock {
+      this.pendingStarts.remove(name)?.cancel(false)
+      this.pendingRerun.remove(name)
+    }
     this.uploadService?.cancel(name)
   }
 
@@ -638,15 +769,45 @@ internal class Exfilac private constructor(
   override fun uploadStartAllAsNecessary(
     reason: EFUploadReason
   ): CompletableFuture<*> {
+    return this.uploadStartMatchingAsNecessary(reason) { _ -> true }
+  }
+
+  override fun uploadStartMatchingAsNecessary(
+    reason: EFUploadReason,
+    uploadFilter: (EFUploadConfiguration) -> Boolean
+  ): CompletableFuture<*> {
     return this.executeCommand {
-      for (upload in this.uploads.get()) {
-        if (this.uploadShouldRun(upload, reason, this.uploadsLastRan[upload.name])) {
-          val delay =
-            Duration.ofMillis(
-              (Math.random() * this.uploadDelayMax.toMillis()).roundToLong()
-            )
-          this.uploadStart(upload.name, delay, reason)
+      if (reason == EFUploadReasonTime) {
+        val now = this.clock.now()
+        val prevPrune = this.lastPrunedAt
+        if (prevPrune == null || prevPrune.isBefore(now.minusHours(24L))) {
+          this.lastPrunedAt = now
+          this.executeDatabase {
+            this.database?.openTransaction()?.use { transaction ->
+              transaction.query(EFQUploadRecordDeleteByAgeType::class.java)
+                .execute(now.minusDays(7L))
+              transaction.commit()
+            }
+          }
         }
+      }
+
+      for (upload in this.uploads.get()) {
+        if (uploadFilter(upload) &&
+          this.uploadShouldRun(upload, reason, this.uploadsLastRan[upload.name])
+        ) {
+          this.uploadStart(upload.name, this.randomDelay(), reason)
+        }
+      }
+    }
+  }
+
+  override fun uploadIndexClear(): CompletableFuture<*> {
+    return this.executeDatabase {
+      this.database?.openTransaction()?.use { transaction ->
+        transaction.query(EFQUploadedFileClearType::class.java)
+          .execute(Optional.empty())
+        transaction.commit()
       }
     }
   }
@@ -657,13 +818,13 @@ internal class Exfilac private constructor(
   ): CompletableFuture<*> {
     return this.executeDatabase {
       val mostRecent = this.uploadService?.mostRecent(uploadName)
-      val uploadIdActual = uploadId ?: mostRecent?.id
-      if (uploadIdActual == null) {
+      if (mostRecent == null) {
         return@executeDatabase
       }
+      val uploadIdActual = uploadId ?: mostRecent.id
 
       this.database?.openTransaction()?.use { t ->
-        this.uploadViewRecordSource.set(Optional.of(mostRecent!!))
+        this.uploadViewRecordSource.set(Optional.of(mostRecent))
         this.uploadViewEventsSource.set(
           t.query(EFQUploadEventRecordListType::class.java)
             .execute(
@@ -785,7 +946,7 @@ internal class Exfilac private constructor(
     reason: EFUploadReason,
     timeLast: OffsetDateTime?
   ): Boolean {
-    if (reason == EFUploadReasonManual) {
+    if (reason == EFUploadReasonManual || reason == EFUploadReasonManualVerify) {
       return true
     }
 
@@ -798,7 +959,9 @@ internal class Exfilac private constructor(
     }
 
     return when (reason) {
-      EFUploadReasonManual -> true
+      EFUploadReasonManual,
+      EFUploadReasonManualVerify -> true
+
       EFUploadReasonTime -> {
         when (upload.policy.schedule) {
           EVERY_FIVE_MINUTES ->

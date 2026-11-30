@@ -33,7 +33,9 @@ import com.io7m.exfilac.core.EFSecretKey
 import com.io7m.exfilac.core.EFUploadConfiguration
 import com.io7m.exfilac.core.EFUploadName
 import com.io7m.exfilac.core.EFUploadPolicy
+import com.io7m.exfilac.core.EFUploadReason
 import com.io7m.exfilac.core.EFUploadReasonManual
+import com.io7m.exfilac.core.EFUploadReasonManualVerify
 import com.io7m.exfilac.core.EFUploadResult
 import com.io7m.exfilac.core.EFUploadSchedule
 import com.io7m.exfilac.core.EFUploadStatus
@@ -50,7 +52,10 @@ import com.io7m.exfilac.core.internal.database.EFQUploadEventRecordListParameter
 import com.io7m.exfilac.core.internal.database.EFQUploadEventRecordListType
 import com.io7m.exfilac.core.internal.database.EFQUploadRecordListParameters
 import com.io7m.exfilac.core.internal.database.EFQUploadRecordListType
+import com.io7m.exfilac.core.internal.database.EFQUploadedFileListType
 import com.io7m.exfilac.core.internal.uploads.EFUploadTask
+import com.io7m.exfilac.s3_uploader.api.EFS3SessionConfiguration
+import com.io7m.exfilac.s3_uploader.api.EFS3SessionType
 import com.io7m.exfilac.s3_uploader.api.EFS3UploadRequest
 import com.io7m.exfilac.s3_uploader.api.EFS3UploadType
 import com.io7m.exfilac.s3_uploader.api.EFS3UploaderType
@@ -280,6 +285,175 @@ class EFUploadTaskDatabaseTest {
   }
 
   /**
+   * Unchanged files indexed from an earlier run are skipped locally with zero S3 sessions,
+   * zero S3 checks, and zero file reads.
+   */
+
+  @Test
+  @Timeout(value = 60L, unit = TimeUnit.SECONDS)
+  fun testSecondRunSkipsUnchangedFilesWithoutS3OrDiskReads() {
+    val f0 = this.addFile("DCIM", "a.jpg", Outcome.UPLOADED)
+    val f1 = this.addFile("DCIM", "b.jpg", Outcome.ALREADY_UPLOADED)
+
+    val uploader1 = RecordingUploader(this.outcomes, readDuringCheck = true)
+    this.taskOf("DCIM", uploader = uploader1).execute()
+
+    assertEquals(1, uploader1.sessionsOpened)
+    assertEquals(1, uploader1.sessionsClosed)
+    assertEquals(listOf("DCIM/a.jpg", "DCIM/b.jpg").toSet(), uploader1.uploadsCreated.toSet())
+    assertEquals(1, f0.reads)
+    assertEquals(1, f1.reads)
+
+    val uploader2 = RecordingUploader(this.outcomes, readDuringCheck = true)
+    this.taskOf("DCIM", uploader = uploader2).execute()
+
+    assertEquals(0, uploader2.sessionsOpened)
+    assertEquals(0, uploader2.sessionsClosed)
+    assertEquals(listOf<String>(), uploader2.uploadsCreated)
+    assertEquals(1, f0.reads)
+    assertEquals(1, f1.reads)
+
+    val latest = this.records().last()
+    assertEquals(EFUploadResult.SUCCEEDED, latest.result)
+    assertEquals(2L, latest.filesRequired)
+    assertEquals(2L, latest.filesSkipped)
+    assertEquals(0L, latest.filesUploaded)
+    assertEquals(
+      listOf(
+        "Upload started.",
+        "2 files have already been uploaded and so were not uploaded again."
+      ),
+      this.events(latest).map { e -> e.message }
+    )
+  }
+
+  /**
+   * Modifying a file's size or mtime invalidates only that file in the index.
+   */
+
+  @Test
+  @Timeout(value = 60L, unit = TimeUnit.SECONDS)
+  fun testModifiedSizeOrTimestampRechecksOnlyChangedFile() {
+    val f0 = this.addFile("DCIM", "unchanged.jpg", Outcome.UPLOADED)
+    val f1 = this.addFile("DCIM", "resized.jpg", Outcome.UPLOADED)
+    val f2 = this.addFile("DCIM", "touched.jpg", Outcome.UPLOADED)
+
+    val uploader1 = RecordingUploader(this.outcomes, readDuringCheck = true)
+    this.taskOf("DCIM", uploader = uploader1).execute()
+    assertEquals(3, uploader1.uploadsCreated.size)
+
+    f1.fileSize = 99L
+    f2.modifiedAt = f2.modifiedAt.plusSeconds(10L)
+
+    val uploader2 = RecordingUploader(this.outcomes, readDuringCheck = true)
+    this.taskOf("DCIM", uploader = uploader2).execute()
+
+    assertEquals(1, uploader2.sessionsOpened)
+    assertEquals(1, uploader2.sessionsClosed)
+    assertEquals(setOf("DCIM/resized.jpg", "DCIM/touched.jpg"), uploader2.uploadsCreated.toSet())
+    assertEquals(1, f0.reads)
+    assertEquals(2, f1.reads)
+    assertEquals(2, f2.reads)
+  }
+
+  /**
+   * Changing the bucket name/endpoint or upload source invalidates matching against older
+   * indexed rows.
+   */
+
+  @Test
+  @Timeout(value = 60L, unit = TimeUnit.SECONDS)
+  fun testBucketOrSourceChangeInvalidatesCacheMatch() {
+    this.addFile("DCIM", "photo.jpg", Outcome.UPLOADED)
+
+    val uploader1 = RecordingUploader(this.outcomes)
+    this.taskOf("DCIM", uploader = uploader1).execute()
+    assertEquals(listOf("DCIM/photo.jpg"), uploader1.uploadsCreated)
+
+    this.database.openTransaction().use { t ->
+      t.query(EFQBucketPutType::class.java).execute(
+        this.bucket.copy(
+          name = EFBucketName("other-bucket"),
+          endpoint = URI.create("https://other.example.com")
+        )
+      )
+      t.commit()
+    }
+
+    val uploader2 = RecordingUploader(this.outcomes)
+    this.taskOf("DCIM", uploader = uploader2).execute()
+    assertEquals(listOf("DCIM/photo.jpg"), uploader2.uploadsCreated)
+
+    val indexed =
+      this.database.openTransaction().use { t ->
+        t.query(EFQUploadedFileListType::class.java).execute(EFUploadName("DCIM"))
+      }["DCIM/photo.jpg"]!!
+    assertEquals("other-bucket", indexed.bucketName)
+    assertEquals("https://other.example.com", indexed.bucketEndpoint)
+  }
+
+  /**
+   * Manual verification ignores the local index, re-checks every file, and removes stale
+   * index entries on failure.
+   */
+
+  @Test
+  @Timeout(value = 60L, unit = TimeUnit.SECONDS)
+  fun testManualVerifyBypassesCacheAndPrunesFailedEntry() {
+    this.addFile("DCIM", "ok.jpg", Outcome.UPLOADED)
+    this.addFile("DCIM", "flaky.jpg", Outcome.UPLOADED)
+
+    val uploader1 = RecordingUploader(this.outcomes)
+    this.taskOf("DCIM", uploader = uploader1).execute()
+    assertEquals(2, uploader1.uploadsCreated.size)
+
+    this.outcomes["DCIM/ok.jpg"] = Outcome.ALREADY_UPLOADED
+    this.outcomes["DCIM/flaky.jpg"] = Outcome.FAILED
+
+    val uploader2 = RecordingUploader(this.outcomes)
+    this.taskOf("DCIM", reason = EFUploadReasonManualVerify, uploader = uploader2).execute()
+    assertEquals(setOf("DCIM/ok.jpg", "DCIM/flaky.jpg"), uploader2.uploadsCreated.toSet())
+
+    val remaining =
+      this.database.openTransaction().use { t ->
+        t.query(EFQUploadedFileListType::class.java).execute(EFUploadName("DCIM"))
+      }
+    assertEquals(setOf("DCIM/ok.jpg"), remaining.keys)
+  }
+
+  /**
+   * Deleting a file from the local folder prunes its row from uploaded_files, and a multi-file
+   * run opens and closes exactly one session and closes every file upload.
+   */
+
+  @Test
+  @Timeout(value = 60L, unit = TimeUnit.SECONDS)
+  fun testDeletedLocalFilePrunedAndSingleSessionUsedAndClosed() {
+    val keep = this.addFile("DCIM", "keep.jpg", Outcome.UPLOADED)
+    val remove = this.addFile("DCIM", "gone.jpg", Outcome.UPLOADED)
+
+    val uploader1 = RecordingUploader(this.outcomes)
+    this.taskOf("DCIM", uploader = uploader1).execute()
+    assertEquals(1, uploader1.sessionsOpened)
+    assertEquals(1, uploader1.sessionsClosed)
+    assertEquals(2, uploader1.uploadsCreated.size)
+    assertEquals(2, uploader1.uploadsClosed.size)
+
+    val dir = this.trees[this.sourceOf("DCIM")]!!
+    dir.childrenField.remove(remove)
+
+    val uploader2 = RecordingUploader(this.outcomes)
+    this.taskOf("DCIM", uploader = uploader2).execute()
+    assertEquals(0, uploader2.sessionsOpened)
+
+    val indexed =
+      this.database.openTransaction().use { t ->
+        t.query(EFQUploadedFileListType::class.java).execute(EFUploadName("DCIM"))
+      }
+    assertEquals(setOf(keep.path.asS3Path()), indexed.keys)
+  }
+
+  /**
    * Another connection writing one short transaction after another, holding the write lock about
    * half of the time.
    */
@@ -329,11 +503,13 @@ class EFUploadTaskDatabaseTest {
     folder: String,
     name: String,
     outcome: Outcome
-  ) {
+  ): File {
     val directory = this.trees[this.sourceOf(folder)]!!
     val path = EFContentPath(this.sourceOf(folder), listOf(folder, name))
-    directory.childrenField.add(File(path, directory))
+    val file = File(path, directory)
+    directory.childrenField.add(file)
     this.outcomes[path.asS3Path()] = outcome
+    return file
   }
 
   private fun failedSteps(
@@ -348,6 +524,8 @@ class EFUploadTaskDatabaseTest {
 
   private fun taskOf(
     folder: String,
+    reason: EFUploadReason = EFUploadReasonManual,
+    uploader: EFS3UploaderType = ScriptedUploader(this.outcomes),
     onStatusChanged: (EFUploadStatus) -> Unit = { }
   ): EFUploadTask {
     return EFUploadTask(
@@ -358,9 +536,9 @@ class EFUploadTaskDatabaseTest {
           return this@EFUploadTaskDatabaseTest.trees[source]!!
         }
       },
-      s3Uploader = ScriptedUploader(this.outcomes),
+      s3Uploader = uploader,
       name = EFUploadName(folder),
-      reason = EFUploadReasonManual,
+      reason = reason,
       onStatusChanged = onStatusChanged,
       clock = EFClockMock
     )
@@ -409,16 +587,21 @@ class EFUploadTaskDatabaseTest {
 
   class File(
     override val path: EFContentPath,
-    override val parent: EFContentDirectoryType
+    override val parent: EFContentDirectoryType,
+    var modifiedAt: OffsetDateTime = EFClockMock.now(),
+    var fileSize: Long = 6L
   ) : EFContentFileType {
+    var reads: Int = 0
+
     override val lastModified: OffsetDateTime
-      get() = EFClockMock.now()
+      get() = this.modifiedAt
     override val contentURI: URI
       get() = URI.create("content://example/${this.path.asS3Path()}")
     override val size: Long
-      get() = 6L
+      get() = this.fileSize
 
     override fun read(): InputStream {
+      this.reads += 1
       return ByteArrayInputStream("Hello.".toByteArray())
     }
   }
@@ -464,6 +647,79 @@ class EFUploadTaskDatabaseTest {
 
     override fun description(): String {
       return "Scripted S3 uploader."
+    }
+
+    override fun close() {
+    }
+  }
+
+  class RecordingUploader(
+    private val outcomes: Map<String, Outcome>,
+    private val readDuringCheck: Boolean = false
+  ) : EFS3UploaderType {
+    var sessionsOpened: Int = 0
+    var sessionsClosed: Int = 0
+    val uploadsCreated = mutableListOf<String>()
+    val uploadsClosed = mutableListOf<String>()
+
+    override fun openSession(
+      configuration: EFS3SessionConfiguration
+    ): EFS3SessionType {
+      this.sessionsOpened += 1
+      return object : EFS3SessionType {
+        override fun create(
+          upload: EFS3UploadRequest,
+          clock: EFClockServiceType
+        ): EFS3UploadType {
+          return this@RecordingUploader.create(upload, clock)
+        }
+
+        override fun close() {
+          this@RecordingUploader.sessionsClosed += 1
+        }
+      }
+    }
+
+    override fun create(
+      upload: EFS3UploadRequest,
+      clock: EFClockServiceType
+    ): EFS3UploadType {
+      this.uploadsCreated.add(upload.path)
+      return object : EFS3UploadType {
+        override fun execute() {
+          if (this@RecordingUploader.readDuringCheck) {
+            upload.streams().use { s -> s.readAllBytes() }
+          }
+          when (outcomes[upload.path]!!) {
+            Outcome.ALREADY_UPLOADED -> {
+              upload.onFileVerified("sha256-${upload.path}")
+              upload.onFileSkipped()
+            }
+
+            Outcome.UPLOADED -> {
+              upload.onInformativeEvent("Remote file does not exist. Upload is required.")
+              upload.onInformativeEvent("Uploading file.")
+              upload.onFileVerified("sha256-${upload.path}")
+              upload.onFileSuccessfullyUploaded()
+            }
+
+            Outcome.FAILED -> {
+              upload.onInformativeEvent("Uploading file.")
+              val e = IOException("Connection reset")
+              upload.onError(e)
+              throw e
+            }
+          }
+        }
+
+        override fun close() {
+          this@RecordingUploader.uploadsClosed.add(upload.path)
+        }
+      }
+    }
+
+    override fun description(): String {
+      return "Recording S3 uploader."
     }
 
     override fun close() {

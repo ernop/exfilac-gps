@@ -228,6 +228,24 @@
         android:background="?android:attr/listDivider" />
 
       <TextView
+        android:id="@+id/settingsClearUploadIndex"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:background="?android:attr/selectableItemBackground"
+        android:clickable="true"
+        android:gravity="center_vertical"
+        android:paddingStart="@dimen/settingsMarginHorizontal"
+        android:paddingEnd="@dimen/settingsMarginHorizontal"
+        android:text="@string/settingsClearUploadIndex"
+        android:textSize="@dimen/settingsHeaderTextSize"
+        android:textStyle="bold" />
+
+      <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="?android:attr/listDivider" />
+
+      <TextView
         android:id="@+id/settingsDumpLogs"
         android:layout_width="match_parent"
         android:layout_height="48dp"

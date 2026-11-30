@@ -9,7 +9,7 @@ import ch.qos.logback.classic.encoder.PatternLayoutEncoder
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.Appender
 import ch.qos.logback.core.rolling.RollingFileAppender
-import ch.qos.logback.core.rolling.TimeBasedRollingPolicy
+import ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy
 import ch.qos.logback.core.util.FileSize
 import ch.qos.logback.core.util.StatusPrinter
 import org.slf4j.LoggerFactory
@@ -61,11 +61,13 @@ object EFApplicationLogging {
         this.start()
       }
     val rollingPolicy =
-      TimeBasedRollingPolicy<ILoggingEvent>().apply {
+      SizeAndTimeBasedRollingPolicy<ILoggingEvent>().apply {
         this.context = loggerContext
-        this.fileNamePattern = "$filename.%d.gz"
+        this.fileNamePattern = File(logDirectory, "$filename.%d{yyyy-MM-dd}.%i.gz").absolutePath
+        this.setMaxFileSize(FileSize.valueOf("2MB"))
         this.maxHistory = 7
         this.setTotalSizeCap(FileSize.valueOf("10MB"))
+        this.isCleanHistoryOnStart = true
       }
     val fileAppender =
       RollingFileAppender<ILoggingEvent>().apply {
@@ -105,7 +107,11 @@ object EFApplicationLogging {
     }
 
     val root = LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME) as Logger
-    root.level = Level.DEBUG
+    root.level = Level.INFO
+
+    (LoggerFactory.getLogger("org.apache") as Logger).level = Level.WARN
+    (LoggerFactory.getLogger("com.io7m.peixoto") as Logger).level = Level.WARN
+    (LoggerFactory.getLogger("software.amazon") as Logger).level = Level.WARN
 
     root.apply {
       this.addAppender(configureFileAppender(loggerContext, cacheDirectory, "log.txt"))

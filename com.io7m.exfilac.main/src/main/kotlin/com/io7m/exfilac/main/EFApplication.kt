@@ -19,6 +19,7 @@ package com.io7m.exfilac.main
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import androidx.core.content.ContextCompat
 import com.io7m.exfilac.clock.api.EFClockSystem
 import com.io7m.exfilac.content_tree.device.EFContentTreeDevice
 import com.io7m.exfilac.core.ExfilacFactory
@@ -91,15 +92,23 @@ class EFApplication : Application() {
   private fun startServices(
     context: Context
   ) {
-    this.supervisor.scheduleWithFixedDelay({
-      if (!EFSupervisorService.isRunning()) {
-        try {
-          this.logger.debug("(Re)starting controller service…")
-          context.startService(Intent(context, EFSupervisorService::class.java))
-        } catch (e: Throwable) {
-          this.logger.error("Failed to start service: ", e)
+    this.supervisor.scheduleWithFixedDelay(
+      {
+        if (!EFSupervisorService.isRunning()) {
+          try {
+            this.logger.debug("(Re)starting controller service…")
+            ContextCompat.startForegroundService(
+              context,
+              Intent(context, EFSupervisorService::class.java)
+            )
+          } catch (e: Throwable) {
+            this.logger.warn("Failed to start service: {}", e.message)
+          }
         }
-      }
-    }, 5L, 30L, TimeUnit.SECONDS)
+      },
+      5L,
+      30L,
+      TimeUnit.SECONDS
+    )
   }
 }

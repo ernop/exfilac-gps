@@ -25,4 +25,20 @@ interface EFS3UploaderType : RPServiceType, AutoCloseable {
     upload: EFS3UploadRequest,
     clock: EFClockServiceType
   ): EFS3UploadType
+
+  fun openSession(
+    configuration: EFS3SessionConfiguration
+  ): EFS3SessionType {
+    return object : EFS3SessionType {
+      override fun create(
+        upload: EFS3UploadRequest,
+        clock: EFClockServiceType
+      ): EFS3UploadType {
+        return this@EFS3UploaderType.create(upload, clock)
+      }
+
+      override fun close() {
+      }
+    }
+  }
 }

@@ -25,7 +25,10 @@ import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.io7m.exfilac.core.EFTimes
+import com.io7m.exfilac.core.EFUploadName
+import com.io7m.exfilac.core.EFUploadReasonManualVerify
 import com.io7m.exfilac.core.EFUploadResult
 import com.io7m.exfilac.core.internal.EFUploadEventRecord
 import com.io7m.exfilac.core.internal.EFUploadRecord
@@ -39,6 +42,8 @@ class EFFragmentUploadStatus : EFScreenFragment() {
 
   private var subscriptions: CloseableCollectionType<ClosingResourceFailedException> =
     CloseableCollection.create()
+
+  private var currentUploadName: EFUploadName? = null
 
   private lateinit var adapter: EFUploadStatusAdapter
   private lateinit var bucket: TextView
@@ -104,6 +109,17 @@ class EFFragmentUploadStatus : EFScreenFragment() {
     this.toolbar.setNavigationOnClickListener {
       EFApplication.application.exfilac.uploadViewCancel()
     }
+    this.toolbar.inflateMenu(R.menu.status_view_menu)
+    this.toolbar.setOnMenuItemClickListener { menuItem ->
+      when (menuItem.itemId) {
+        R.id.uploadStatusMenuVerify -> {
+          this.confirmVerifyAgainstBucket()
+          true
+        }
+
+        else -> false
+      }
+    }
 
     this.listView.layoutManager = LinearLayoutManager(view.context)
     this.listView.setHasFixedSize(true)
@@ -133,10 +149,30 @@ class EFFragmentUploadStatus : EFScreenFragment() {
     )
   }
 
+  private fun confirmVerifyAgainstBucket() {
+    val uploadName = this.currentUploadName ?: return
+    val builder = MaterialAlertDialogBuilder(this.requireContext())
+    builder.setTitle(R.string.uploadVerifyBucket)
+    builder.setMessage(this.getString(R.string.uploadVerifyBucketConfirm, uploadName.value))
+    builder.setNegativeButton(R.string.cancel) { dialog, _ ->
+      dialog.cancel()
+    }
+    builder.setPositiveButton(R.string.uploadVerifyStart) { _, _ ->
+      EFApplication.application.exfilac.uploadStart(
+        uploadName,
+        Duration.ofMillis(0L),
+        EFUploadReasonManualVerify
+      )
+      EFApplication.application.exfilac.uploadViewCancel()
+    }
+    builder.show()
+  }
+
   private fun onUploadRecordChanged(
     newValue: Optional<EFUploadRecord>
   ) {
     newValue.ifPresent { rec ->
+      this.currentUploadName = rec.configuration
       val timeStart = rec.timeStart
       val timeEnd = rec.timeEnd
 

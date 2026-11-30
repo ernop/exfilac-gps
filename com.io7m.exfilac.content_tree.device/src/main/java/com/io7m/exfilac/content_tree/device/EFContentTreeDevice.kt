@@ -23,8 +23,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.MediaStore
-import androidx.documentfile.provider.DocumentFile
 import com.io7m.exfilac.content_tree.api.EFContentDirectoryType
 import com.io7m.exfilac.content_tree.api.EFContentFileType
 import com.io7m.exfilac.content_tree.api.EFContentPath
@@ -42,6 +42,23 @@ class EFContentTreeDevice(
   private val contentResolver: ContentResolver
 ) : EFContentTreeFactoryType {
 
+  companion object {
+    private val ROOT_PROJECTION =
+      arrayOf(
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED
+      )
+
+    private val CHILD_PROJECTION =
+      arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+        DocumentsContract.Document.COLUMN_SIZE,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED
+      )
+  }
+
   private sealed class Node(
     override val path: EFContentPath
   ) : EFContentTreeNodeType
@@ -51,19 +68,23 @@ class EFContentTreeDevice(
     override val contentURI: URI,
     override val lastModified: OffsetDateTime,
     override val size: Long,
+    private val mimeType: String?,
     private var parentReference: DirectoryNode?
   ) : Node(path), EFContentFileType {
     override val parent: EFContentDirectoryType?
       get() = this.parentReference
 
     override fun read(): InputStream {
-      return contentResolver.openInputStream(
-        originalUriOf(Uri.parse(contentURI.toString()))
-      ) ?: throw IOException("Failed to open input stream: $contentURI")
+      return this@EFContentTreeDevice.contentResolver.openInputStream(
+        this@EFContentTreeDevice.originalUriOf(
+          Uri.parse(this.contentURI.toString()),
+          this.mimeType
+        )
+      ) ?: throw IOException("Failed to open input stream: ${this.contentURI}")
     }
 
     override fun toString(): String {
-      return "[File $contentURI]"
+      return "[File ${this.contentURI}]"
     }
   }
 
@@ -79,7 +100,7 @@ class EFContentTreeDevice(
       get() = this.childrenList.toList()
 
     override fun toString(): String {
-      return "[Directory ${path.path}]"
+      return "[Directory ${this.path.path}]"
     }
   }
 
@@ -91,15 +112,19 @@ class EFContentTreeDevice(
    * read refuses to start without it. MediaStore.setRequireOriginal cannot make that check:
    * getMediaUri grants access to the URI without a query, MediaProvider matches the grant
    * against the URI including "?requireOriginal=1", and every open fails with "has no
-   * access". MediaStore has no entry for trashed, pending and .thumbnails files; treeWalk skips
-   * them as hidden entries before they get here.
+   * access". MediaStore has no entry for trashed, pending and .thumbnails files; walkDirectory
+   * skips them as hidden entries before they get here.
    */
 
   private fun originalUriOf(
-    documentUri: Uri
+    documentUri: Uri,
+    knownMimeType: String?
   ): Uri {
-    val mimeType = this.contentResolver.getType(documentUri)
-      ?: throw IOException("No MIME type for $documentUri")
+    val mimeType =
+      knownMimeType?.takeIf { it.isNotBlank() }
+        ?: this.contentResolver.getType(documentUri)
+        ?: throw IOException("No MIME type for $documentUri")
+
     if (listOf("image/", "video/", "audio/").none { prefix -> mimeType.startsWith(prefix) }) {
       return documentUri
     }
@@ -119,11 +144,11 @@ class EFContentTreeDevice(
   override fun create(
     source: URI
   ): EFContentTreeNodeType {
-    return this.createActual(context as Context, source)
+    return this.createActual(this.context as Context, source)
   }
 
   private fun createActual(
-    context: Context,
+    @Suppress("UNUSED_PARAMETER") context: Context,
     source: URI
   ): EFContentTreeNodeType {
     val sourceURI =
@@ -131,8 +156,8 @@ class EFContentTreeDevice(
 
     /*
      * We, again, try to obtain persistent permissions to read from the given source. The caller
-     * should already have done this, but Android is a mess of security theater and incompetence,
-     * and there don't appear to be any downsides to requesting the permission again.
+     * should already have done this, but there don't appear to be any downsides to requesting
+     * the permission again.
      */
 
     this.contentResolver.takePersistableUriPermission(
@@ -140,85 +165,124 @@ class EFContentTreeDevice(
       Intent.FLAG_GRANT_READ_URI_PERMISSION
     )
 
-    val root = DocumentFile.fromTreeUri(context, sourceURI)
-      ?: throw IOException("Could not open $source as a filesystem.")
+    val treeDocId =
+      try {
+        DocumentsContract.getTreeDocumentId(sourceURI)
+      } catch (e: IllegalArgumentException) {
+        throw IOException("Could not open $source as a filesystem.", e)
+      }
 
-    return this.treeWalk(
-      source = source,
-      path = listOf(),
-      parent = null,
-      element = root,
-    )
-  }
+    val rootDocUri =
+      DocumentsContract.buildDocumentUriUsingTree(sourceURI, treeDocId)
 
-  private fun treeWalk(
-    source: URI,
-    path: List<String>,
-    parent: DirectoryNode?,
-    element: DocumentFile
-  ): EFContentTreeNodeType {
-    if (element.isFile) {
-      return FileNode(
-        path = EFContentPath(source, path.plus(element.name!!)),
-        contentURI = URI.create(element.uri.toString()),
-        size = element.length(),
-        lastModified = lastModifiedOf(element),
-        parentReference = parent
-      )
-    }
+    var rootName: String? = null
+    var rootLastModifiedMs = 0L
+    this.contentResolver.query(rootDocUri, ROOT_PROJECTION, null, null, null)?.use { cursor ->
+      if (cursor.moveToFirst()) {
+        val nameIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+        val modIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+        if (nameIndex >= 0) {
+          rootName = cursor.getString(nameIndex)
+        }
+        if (modIndex >= 0 && !cursor.isNull(modIndex)) {
+          rootLastModifiedMs = cursor.getLong(modIndex)
+        }
+      }
+    } ?: throw IOException("Could not open $source as a filesystem.")
 
-    if (element.isVirtual) {
-      return FileNode(
-        path = EFContentPath(source, path.plus(element.name!!)),
-        contentURI = URI.create(element.uri.toString()),
-        size = element.length(),
-        lastModified = lastModifiedOf(element),
-        parentReference = parent
-      )
-    }
+    val resolvedRootName =
+      rootName?.takeIf { it.isNotEmpty() }
+        ?: throw IOException("Could not open $source as a filesystem.")
 
-    if (element.isDirectory) {
-      val newParent = DirectoryNode(
-        path = EFContentPath(source, path.plus(element.name!!)),
-        parentReference = parent,
-        lastModified = lastModifiedOf(element),
+    val rootNode =
+      DirectoryNode(
+        path = EFContentPath(source, listOf(resolvedRootName)),
+        parentReference = null,
+        lastModified = OffsetDateTime.ofInstant(Instant.ofEpochMilli(rootLastModifiedMs), UTC),
         childrenList = mutableListOf()
       )
-      for (subNode in element.listFiles()) {
-        if (isHidden(subNode)) {
-          continue
-        }
-        newParent.childrenList.add(
-          this.treeWalk(
-            source = source,
-            path = newParent.path.path,
-            parent = newParent,
-            element = subNode
-          )
-        )
-      }
-      return newParent
-    }
 
-    throw IllegalStateException("File is not a file, directory, or virtual.")
+    this.walkDirectory(
+      source = source,
+      treeUri = sourceURI,
+      directoryDocId = treeDocId,
+      directoryNode = rootNode
+    )
+    return rootNode
   }
 
   /*
-   * Entries whose names start with "." are hidden: .thumbnails, .trashed-*, .pending-*, .nomedia
-   * and the like. MediaStore has no entry for most of them, so reading them would fail on every
-   * run, and a hidden directory such as .thumbnails can hold thousands of files. They are skipped
-   * without listing their contents.
+   * Query each directory once via DocumentsContract to avoid per-file Binder IPC calls through
+   * DocumentFile. Entries whose names start with "." are hidden (.thumbnails, .trashed-*,
+   * .pending-*, .nomedia); they are skipped without listing their contents.
    */
 
-  private fun isHidden(
-    element: DocumentFile
-  ): Boolean {
-    return element.name?.startsWith(".") == true
-  }
+  private fun walkDirectory(
+    source: URI,
+    treeUri: Uri,
+    directoryDocId: String,
+    directoryNode: DirectoryNode
+  ) {
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, directoryDocId)
+    this.contentResolver.query(childrenUri, CHILD_PROJECTION, null, null, null)?.use { cursor ->
+      val colDocId = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+      val colName = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+      val colMime = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+      val colSize = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+      val colLastMod = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-  private fun lastModifiedOf(
-    element: DocumentFile
-  ): OffsetDateTime {
-    return OffsetDateTime.ofInstant(Instant.ofEpochMilli(element.lastModified()), UTC)
+      while (cursor.moveToNext()) {
+        val docId = if (colDocId >= 0) cursor.getString(colDocId) else null
+        val name = if (colName >= 0) cursor.getString(colName) else null
+        if (docId.isNullOrEmpty() || name.isNullOrEmpty() || name.startsWith(".")) {
+          continue
+        }
+
+        val mimeType = if (colMime >= 0) cursor.getString(colMime) else null
+        val lastModMs =
+          if (colLastMod >= 0 && !cursor.isNull(colLastMod)) {
+            cursor.getLong(colLastMod)
+          } else {
+            0L
+          }
+        val lastModified = OffsetDateTime.ofInstant(Instant.ofEpochMilli(lastModMs), UTC)
+        val childPath = EFContentPath(source, directoryNode.path.path.plus(name))
+
+        if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+          val subDir =
+            DirectoryNode(
+              path = childPath,
+              parentReference = directoryNode,
+              lastModified = lastModified,
+              childrenList = mutableListOf()
+            )
+          this.walkDirectory(
+            source = source,
+            treeUri = treeUri,
+            directoryDocId = docId,
+            directoryNode = subDir
+          )
+          directoryNode.childrenList.add(subDir)
+        } else {
+          val size =
+            if (colSize >= 0 && !cursor.isNull(colSize)) {
+              cursor.getLong(colSize)
+            } else {
+              0L
+            }
+          val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+          directoryNode.childrenList.add(
+            FileNode(
+              path = childPath,
+              contentURI = URI.create(childUri.toString()),
+              lastModified = lastModified,
+              size = size,
+              mimeType = mimeType,
+              parentReference = directoryNode
+            )
+          )
+        }
+      }
+    } ?: throw IOException("Could not list children of $directoryDocId in $source.")
   }
 }

@@ -8,7 +8,7 @@ Raynsford, and is not affiliated with or endorsed by Exfilac's author.
 
 Exfilac's last release is 1.1.4 (December 2024). Its Codeberg repository
 accepts no issues or pull requests and its GitHub repository is archived, so
-fixes cannot go upstream. Exfilac GPS starts from 1.1.4 and fixes four
+fixes cannot go upstream. Exfilac GPS starts from 1.1.4 and fixes these
 problems:
 
 1. **Photos and videos lose their location.** Android removes the GPS
@@ -34,6 +34,20 @@ problems:
    thousands of photos is tens of thousands of lines saying that no upload is
    needed. Exfilac GPS waits for the other upload's write, and a file that is
    already in the bucket only adds to a count.
+5. **Every file is re-read and re-checked on every run.** Exfilac keeps no
+   local index of already-uploaded files, so it streams and hashes every
+   photo and video again on every run, sends a separate `HeadObject` request
+   over a newly created HTTP client for each file, and re-runs all folders
+   on process restarts, network transitions or single-photo triggers. Exfilac
+   GPS tracks verified files in SQLite so unchanged files are skipped locally,
+   reuses one S3/HTTP session per run, scopes media triggers to the changed
+   directory, coalesces triggers, and persists last-run times.
+6. **Service restart loops and unbounded debug logs.** Exfilac never marks
+   its foreground supervisor service as running, restarting it every 30
+   seconds, and keeps its root logger at `DEBUG` with daily archives written
+   outside the log directory. Exfilac GPS fixes the supervisor flag, logs at
+   `INFO` with bounded in-folder rolling archives, and records concise run
+   summaries and file failures.
 
 The [latest release](https://github.com/ernop/exfilac-gps/releases/latest)
 has a signed APK; see [Installing](#installing).
@@ -87,17 +101,44 @@ app, so the version stays 1.1.4.
   GPS reads and writes in separate transactions, waits up to 30 seconds for
   another connection's write (Exfilac: 3 seconds), and retries a write that
   still finds the database busy.
-- **Short upload logs.** Exfilac adds about six events to an upload's log for
-  every file it checks: "Calculating local content hash.", the local and
-  remote hashes, "Hashes and size match, no upload is required." and "File
-  has already been uploaded and so will not be uploaded again." Exfilac GPS
-  writes those steps only to the debug log, which Save Logs in Settings
-  saves. A file that is already in the bucket only adds to the upload's
-  skipped count, written at most once a second, and the log ends with one
-  line such as "2000 files have already been uploaded and so were not
-  uploaded again." A file that is uploaded or fails keeps its events,
-  starting with why it is uploaded: the bucket has no copy, or its copy has a
-  different size or hash.
+- **Local uploaded-file index and manual verify.** Exfilac re-reads and
+  `HeadObject`-checks every file in every configured directory on every run.
+  Exfilac GPS records verified files (`size`, `lastModified`, SHA-256,
+  bucket endpoint/name, and directory URI) in an `uploaded_files` SQLite
+  table and skips unchanged files locally with zero disk reads or S3 calls.
+  Deleted local files are pruned from the index automatically. An upload's
+  status view adds **Verify against bucket** to bypass the index on demand,
+  and Settings adds **Clear local upload index**.
+- **Shared S3/HTTP session and faster file checks.** Exfilac creates a new
+  `ApacheHttpClient`, `S3Client`, and stream-supervisor thread per file and
+  never closes the HTTP client explicitly. Exfilac GPS reuses one `S3Client`
+  and `ApacheHttpClient` across an upload run (closed cleanly in `finally`),
+  queries `HeadObject` before reading the local file, computes per-part MD5s
+  only when resuming an unfinished multi-part upload, spawns the stream
+  supervisor thread only while uploading, and lists SAF directories in bulk
+  via `DocumentsContract`.
+- **Scoped, coalesced, and persistent scheduling.** Exfilac GPS persists
+  last-run timestamps across process restarts, coalesces burst triggers and
+  queued photo re-runs, observes only external media changes, ignores
+  deletes/pending/trashed/hidden items and unrelated directories, uses
+  `registerDefaultNetworkCallback` tracking the active default network, sets
+  `EFSupervisorService.isRunning` properly (stopping 30-second restart
+  loops), prunes old upload records daily as well as at boot, and throttles
+  status-view database refreshes.
+- **Short upload logs and bounded INFO logging.** Exfilac adds about six events
+  to an upload's log for every file it checks: "Calculating local content
+  hash.", the local and remote hashes, "Hashes and size match, no upload is
+  required." and "File has already been uploaded and so will not be uploaded
+  again." Exfilac GPS leaves per-file skip details at debug level; a file that
+  is already in the bucket only adds to the upload's skipped count, written
+  at most once a second, and the event log ends with one line such as "2000
+  files have already been uploaded and so were not uploaded again." A file
+  that is uploaded or fails keeps its events, starting with why it is
+  uploaded: the bucket has no copy, or its copy has a different size or hash.
+  Root logging defaults to `INFO` (with third-party HTTP/SDK libraries at
+  `WARN`), writes bounded rolling `.gz` archives inside the `log` cache
+  folder (`2 MB` per file, 7 days / `10 MB` cap), and records per-run
+  summaries and per-file errors.
 - **Notifications.** The ongoing notification shows the file being uploaded
   and the percentage of it in the bucket. When a run ends with files that did
   not upload, a notification names them. Exfilac's notification only says
@@ -107,7 +148,7 @@ app, so the version stays 1.1.4.
   settings.
 - **Version numbers.** `versionName` is upstream's plus `-gpsN`, and
   `versionCode` is upstream's × 100 + N, where N counts revisions on one
-  upstream release. The current version is 1.1.4-gps5.
+  upstream release. The current version is 1.1.4-gps6.
 - **Android 10 or later.** `minSdk` is 29 (upstream: 26), because
   `MediaStore.getMediaUri` needs it.
 

@@ -27,6 +27,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Collection;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.opentelemetry.api.trace.Span;
 
@@ -41,6 +42,9 @@ public final class EFDatabase
   EFDatabaseTransactionType,
   EFDatabaseQueryProviderType<?, ?, ?>>
   implements EFDatabaseType {
+
+  private final AtomicBoolean walConfigured = new AtomicBoolean(false);
+
   /**
    * The database.
    *
@@ -74,7 +78,9 @@ public final class EFDatabase
     final Connection connection,
     final Map<Class<?>, EFDatabaseQueryProviderType<?, ?, ?>> queries)
     throws DDatabaseException {
-    setWALMode(connection);
+    if (this.walConfigured.compareAndSet(false, true)) {
+      setWALMode(connection);
+    }
     return new EFDatabaseConnection(
       this,
       span,

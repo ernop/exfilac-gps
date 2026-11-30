@@ -87,6 +87,9 @@
   <string name="uploadStartedManually">Upload started manually.</string>
   <string name="uploadStatusDetails">Most recent upload</string>
   <string name="uploadStatusEventCount">%d events logged.</string>
+  <string name="uploadVerifyBucket">Verify against bucket</string>
+  <string name="uploadVerifyBucketConfirm">Re-check all files in \"%1$s\" against the bucket?\n\nThis bypasses the local upload index and reads every file to verify hashes against the bucket.</string>
+  <string name="uploadVerifyStart">Verify</string>
 
   <string name="discard">Discard</string>
   <string name="saveChanges">Save changes</string>
@@ -110,6 +113,9 @@
   <string name="settingsUploads">Uploads</string>
   <string name="settingsUserManual">User Manual</string>
   <string name="settingsVersion">Version</string>
+  <string name="settingsClearUploadIndex">Clear local upload index</string>
+  <string name="settingsClearUploadIndexConfirm">Clear the local index of already-uploaded files?\n\nNo files in your buckets or on this device will be deleted. The next run of each upload will re-check every file against the bucket.</string>
+  <string name="settingsClearUploadIndexDone">Local upload index cleared.</string>
   <string name="settingsDumpLogs">Save Logs</string>
   <string name="settingsSavedLogsTo">Saved logs to %s</string>
   <string name="settingsLive">Click to see the live version of this documentation at\nhttps://www.io7m.com/software/exfilac/documentation/index-m.xhtml</string>

@@ -36,5 +36,6 @@ data class EFS3UploadRequest(
   val onInformativeEvent: (String) -> Unit,
   val onError: (Throwable) -> Unit,
   val onFileSkipped: () -> Unit,
-  val onFileSuccessfullyUploaded: () -> Unit
+  val onFileSuccessfullyUploaded: () -> Unit,
+  val onFileVerified: (String) -> Unit = { _ -> }
 )

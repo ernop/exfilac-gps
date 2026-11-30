@@ -26,8 +26,10 @@ import com.io7m.jattribute.core.AttributeReadableType
 import com.io7m.jattribute.core.Attributes
 import org.slf4j.LoggerFactory
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * A service that does nothing but sit in the foreground.
@@ -37,6 +39,9 @@ class EFSupervisorService : Service() {
 
   private val logger =
     LoggerFactory.getLogger(EFSupervisorService::class.java)
+
+  private val statusTask =
+    AtomicReference<ScheduledFuture<*>?>(null)
 
   companion object {
     private val executor =
@@ -49,7 +54,7 @@ class EFSupervisorService : Service() {
       }
 
     private val areNotificationsPermittedSource =
-      Attributes.create({ e -> })
+      Attributes.create({ _ -> })
         .withValue(false)
 
     val areNotificationsPermitted: AttributeReadableType<Boolean> =
@@ -72,21 +77,28 @@ class EFSupervisorService : Service() {
   override fun onCreate() {
     super.onCreate()
 
-    executor.scheduleWithFixedDelay({
-      EFUIThread.runOnUIThread {
-        areNotificationsPermittedSource.set(
-          EFNotifications.notificationsArePermitted(EFApplication.application)
-        )
-        try {
-          EFNotifications.updateUploadNotifications(
-            EFApplication.application,
-            EFApplication.application.exfilac
-          )
-        } catch (e: Throwable) {
-          this.logger.error("Failed to update notifications: ", e)
-        }
-      }
-    }, 1L, 5L, TimeUnit.SECONDS)
+    val task =
+      executor.scheduleWithFixedDelay(
+        {
+          EFUIThread.runOnUIThread {
+            areNotificationsPermittedSource.set(
+              EFNotifications.notificationsArePermitted(EFApplication.application)
+            )
+            try {
+              EFNotifications.updateUploadNotifications(
+                EFApplication.application,
+                EFApplication.application.exfilac
+              )
+            } catch (e: Throwable) {
+              this.logger.error("Failed to update notifications: ", e)
+            }
+          }
+        },
+        1L,
+        5L,
+        TimeUnit.SECONDS
+      )
+    this.statusTask.set(task)
   }
 
   override fun onStartCommand(
@@ -95,6 +107,7 @@ class EFSupervisorService : Service() {
     startId: Int
   ): Int {
     this.startForegroundSupervisorService()
+    isRunning.set(true)
 
     try {
       if (!EFSchedulerService.isRunning()) {
@@ -124,6 +137,12 @@ class EFSupervisorService : Service() {
     }
 
     return super.onStartCommand(intent, flags, startId)
+  }
+
+  override fun onDestroy() {
+    isRunning.set(false)
+    this.statusTask.getAndSet(null)?.cancel(false)
+    super.onDestroy()
   }
 
   private fun startForegroundSupervisorService() {

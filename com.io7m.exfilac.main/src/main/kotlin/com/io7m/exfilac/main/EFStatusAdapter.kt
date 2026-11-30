@@ -159,14 +159,6 @@ class EFStatusAdapter : ListAdapter<EFUploadStatus, RecyclerView.ViewHolder>(dif
           this.startCancel.setImageResource(R.drawable.start_24)
           this.onClick = OnClick.START
 
-          this.startCancel.setOnClickListener {
-            EFApplication.application.exfilac.uploadStart(
-              newUploadStatus.name,
-              Duration.ofMillis(0L),
-              EFUploadReasonManual
-            )
-          }
-
           this.description.text =
             this.view.context.getString(
               R.string.statusCompleted,
@@ -208,14 +200,6 @@ class EFStatusAdapter : ListAdapter<EFUploadStatus, RecyclerView.ViewHolder>(dif
         is EFUploadStatusFailed -> {
           this.startCancel.setImageResource(R.drawable.start_24)
           this.onClick = OnClick.START
-
-          this.startCancel.setOnClickListener {
-            EFApplication.application.exfilac.uploadStart(
-              newUploadStatus.name,
-              Duration.ofMillis(0L),
-              EFUploadReasonManual
-            )
-          }
 
           this.description.text =
             this.view.context.getString(

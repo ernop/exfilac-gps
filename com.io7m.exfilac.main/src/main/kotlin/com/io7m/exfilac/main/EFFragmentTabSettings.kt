@@ -27,6 +27,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.Fragment
 import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.io7m.exfilac.core.EFSettings
 import com.io7m.jmulticlose.core.CloseableCollection
@@ -44,6 +45,7 @@ class EFFragmentTabSettings : Fragment() {
   private var subscriptions: CloseableCollectionType<ClosingResourceFailedException> =
     CloseableCollection.create()
 
+  private lateinit var clearUploadIndex: TextView
   private lateinit var permissions: TextView
   private lateinit var commit: TextView
   private lateinit var manual: TextView
@@ -83,6 +85,8 @@ class EFFragmentTabSettings : Fragment() {
       view.findViewById(R.id.settingsSupport)
     this.manual =
       view.findViewById(R.id.settingsUserManual)
+    this.clearUploadIndex =
+      view.findViewById(R.id.settingsClearUploadIndex)
     this.saveLogs =
       view.findViewById(R.id.settingsDumpLogs)
     this.permissions =
@@ -116,6 +120,28 @@ class EFFragmentTabSettings : Fragment() {
         bundledURI = URI.create("file:///android_asset/manual/index-m.xhtml"),
         externalURI = URI.create("https://www.io7m.com/software/exfilac/documentation/index-m.xhtml")
       )
+    }
+
+    this.clearUploadIndex.setOnClickListener {
+      val builder = MaterialAlertDialogBuilder(this.requireContext())
+      builder.setTitle(R.string.settingsClearUploadIndex)
+      builder.setMessage(R.string.settingsClearUploadIndexConfirm)
+      builder.setNegativeButton(R.string.cancel) { dialog, _ ->
+        dialog.cancel()
+      }
+      builder.setPositiveButton(R.string.settingsClearUploadIndex) { _, _ ->
+        EFApplication.application.exfilac.uploadIndexClear()
+          .thenApply {
+            EFUIThread.runOnUIThread {
+              Toast.makeText(
+                EFApplication.application,
+                R.string.settingsClearUploadIndexDone,
+                Toast.LENGTH_SHORT
+              ).show()
+            }
+          }
+      }
+      builder.show()
     }
 
     this.saveLogs.setOnClickListener {

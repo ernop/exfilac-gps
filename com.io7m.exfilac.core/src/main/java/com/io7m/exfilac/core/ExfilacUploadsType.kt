@@ -53,6 +53,13 @@ interface ExfilacUploadsType {
     reason: EFUploadReason
   ): CompletableFuture<*>
 
+  fun uploadStartMatchingAsNecessary(
+    reason: EFUploadReason,
+    uploadFilter: (EFUploadConfiguration) -> Boolean
+  ): CompletableFuture<*>
+
+  fun uploadIndexClear(): CompletableFuture<*>
+
   fun uploadViewSelect(
     uploadName: EFUploadName,
     uploadId: EFUploadID?

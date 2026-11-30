@@ -17,6 +17,8 @@
 package com.io7m.exfilac.tests
 
 import com.io7m.exfilac.s3_uploader.amazon.EFS3AMZUpload
+import com.io7m.exfilac.s3_uploader.amazon.EFS3AMZUploader
+import com.io7m.exfilac.s3_uploader.api.EFS3SessionConfiguration
 import com.io7m.exfilac.s3_uploader.api.EFS3UploadRequest
 import com.io7m.peixoto.sdk.software.amazon.awssdk.auth.credentials.AwsBasicCredentials
 import com.io7m.peixoto.sdk.software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
@@ -256,6 +258,64 @@ class EFS3AMZUploadResumeTest {
     )
     assertEquals(1, this.skipped)
     assertEquals(2, this.uploaded)
+  }
+
+  @Test
+  fun testSharedSessionUploadsAndSkipsAndReportsVerifiedSha256() {
+    val data1 = randomBytes(512 * 1024, 11L)
+    val data2 = randomBytes(768 * 1024, 12L)
+    val expected1 = sha256Of(data1)
+    val expected2 = sha256Of(data2)
+    val verified = mutableListOf<String>()
+
+    val uploader = EFS3AMZUploader()
+    uploader.openSession(
+      EFS3SessionConfiguration(
+        accessKey = "test",
+        secretKey = "testtesttest",
+        region = "us-east-1",
+        endpoint = this.endpoint,
+        bucket = this.bucket,
+        pathStyle = true
+      )
+    ).use { session ->
+      val req1 =
+        EFS3UploadRequest(
+          accessKey = "test",
+          secretKey = "testtesttest",
+          region = "us-east-1",
+          endpoint = this.endpoint,
+          bucket = this.bucket,
+          path = "Pictures/session-1.jpg",
+          contentType = "application/octet-stream",
+          size = data1.size.toLong(),
+          streams = { data1.inputStream() },
+          pathStyle = true,
+          temporaryDirectory = Paths.get("/tmp"),
+          onStatistics = { },
+          onInformativeEvent = { message -> this.events.add(message) },
+          onError = { },
+          onFileSkipped = { this.skipped += 1 },
+          onFileSuccessfullyUploaded = { this.uploaded += 1 },
+          onFileVerified = { sha -> verified.add(sha) }
+        )
+      session.create(req1, EFClockMock).use { u -> u.execute() }
+
+      val req2 = req1.copy(
+        path = "Pictures/session-2.jpg",
+        size = data2.size.toLong(),
+        streams = { data2.inputStream() }
+      )
+      session.create(req2, EFClockMock).use { u -> u.execute() }
+
+      session.create(req1, EFClockMock).use { u -> u.execute() }
+    }
+
+    assertEquals(2, this.uploaded)
+    assertEquals(1, this.skipped)
+    assertEquals(listOf(expected1, expected2, expected1), verified)
+    assertArrayEquals(data1, this.download("Pictures/session-1.jpg"))
+    assertArrayEquals(data2, this.download("Pictures/session-2.jpg"))
   }
 
   private fun upload(

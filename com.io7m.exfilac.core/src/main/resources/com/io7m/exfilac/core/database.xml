@@ -139,4 +139,49 @@ CREATE TABLE settings (
 ) STRICT
 ]]></Statement>
   </Schema>
+
+  <Schema versionCurrent="4">
+    <Comment>
+      The uploaded_files table caches files that have already been verified against or uploaded to
+      their destination bucket so unchanged files can be skipped without re-reading or issuing
+      redundant network checks.
+    </Comment>
+
+    <Statement><![CDATA[
+CREATE TABLE uploaded_files (
+  uploaded_file_upload_name     TEXT    NOT NULL,
+  uploaded_file_path            TEXT    NOT NULL,
+  uploaded_file_bucket_endpoint TEXT    NOT NULL,
+  uploaded_file_bucket_name     TEXT    NOT NULL,
+  uploaded_file_source_uri      TEXT    NOT NULL,
+  uploaded_file_size            INTEGER NOT NULL,
+  uploaded_file_last_modified   INTEGER NOT NULL,
+  uploaded_file_sha256          TEXT    NOT NULL,
+  uploaded_file_verified_at     INTEGER NOT NULL,
+
+  CONSTRAINT uploaded_files_primary
+    PRIMARY KEY (uploaded_file_upload_name, uploaded_file_path),
+
+  CONSTRAINT uploaded_files_upload_exists
+    FOREIGN KEY (uploaded_file_upload_name)
+      REFERENCES upload_configurations (upload_name)
+        ON DELETE CASCADE
+) STRICT
+]]></Statement>
+
+    <Statement><![CDATA[
+CREATE INDEX upload_events_by_record
+  ON upload_events (upload_event_record_id, upload_event_time, upload_event_id)
+]]></Statement>
+
+    <Statement><![CDATA[
+CREATE INDEX upload_records_by_name
+  ON upload_records (upload_name, upload_record_id DESC)
+]]></Statement>
+
+    <Statement><![CDATA[
+CREATE INDEX upload_records_by_time
+  ON upload_records (upload_record_time_start)
+]]></Statement>
+  </Schema>
 </Schemas>

@@ -22,14 +22,8 @@ import com.io7m.exfilac.s3_uploader.api.EFS3UploadRequest
 import com.io7m.exfilac.s3_uploader.api.EFS3UploadType
 import com.io7m.jmulticlose.core.CloseableCollection
 import com.io7m.peixoto.sdk.org.apache.commons.codec.binary.Base64
-import com.io7m.peixoto.sdk.software.amazon.awssdk.auth.credentials.AwsBasicCredentials
-import com.io7m.peixoto.sdk.software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
-import com.io7m.peixoto.sdk.software.amazon.awssdk.awscore.retry.AwsRetryStrategy
 import com.io7m.peixoto.sdk.software.amazon.awssdk.core.sync.RequestBody
 import com.io7m.peixoto.sdk.software.amazon.awssdk.http.ContentStreamProvider
-import com.io7m.peixoto.sdk.software.amazon.awssdk.http.SdkHttpClient
-import com.io7m.peixoto.sdk.software.amazon.awssdk.http.apache.ApacheHttpClient
-import com.io7m.peixoto.sdk.software.amazon.awssdk.regions.Region
 import com.io7m.peixoto.sdk.software.amazon.awssdk.services.s3.S3Client
 import com.io7m.peixoto.sdk.software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest
 import com.io7m.peixoto.sdk.software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest
@@ -49,9 +43,7 @@ import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
-import java.time.Duration
 import java.util.Locale
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -60,6 +52,7 @@ import java.util.concurrent.atomic.AtomicReference
 class EFS3AMZUpload(
   private val upload: EFS3UploadRequest,
   private val clock: EFClockServiceType,
+  private val sharedClient: S3Client? = null
 ) : EFS3UploadType {
 
   private val logger =
@@ -76,10 +69,6 @@ class EFS3AMZUpload(
 
   private val resources =
     CloseableCollection.create()
-
-  private lateinit var executor: ExecutorService
-  private lateinit var httpClient: SdkHttpClient
-  private lateinit var s3client: S3Client
 
   private val done =
     AtomicBoolean()
@@ -100,75 +89,98 @@ class EFS3AMZUpload(
   private var octetsCompleted = 0L
 
   override fun execute() {
-    this.executor =
-      Executors.newSingleThreadExecutor { r ->
-        val thread = Thread(r)
-        thread.name = "com.io7m.exfilac.s3.upload_supervisor[${thread.id}]"
-        thread.priority = Thread.MIN_PRIORITY
-        thread
-      }
-
-    this.resources.add(AutoCloseable { this.executor.shutdown() })
-
     try {
-      this.executor.execute(this::executeStreamSupervisor)
+      val client =
+        this.sharedClient ?: this.resources.add(
+          createS3ClientHandle(
+            accessKey = this.upload.accessKey,
+            secretKey = this.upload.secretKey,
+            region = this.upload.region,
+            endpoint = this.upload.endpoint,
+            pathStyle = this.upload.pathStyle
+          )
+        ).client
 
-      val credentials =
-        StaticCredentialsProvider.create(
-          AwsBasicCredentials.create(this.upload.accessKey, this.upload.secretKey)
-        )
-
-      this.httpClient =
-        this.resources.add(
-          ApacheHttpClient.builder()
-            .connectionTimeout(Duration.ofSeconds(60L))
-            .socketTimeout(Duration.ofSeconds(60L))
-            .build()
-        )
-
-      val clientBuilder = S3Client.builder()
-      clientBuilder.credentialsProvider(credentials)
-      clientBuilder.httpClient(this.httpClient)
-      clientBuilder.region(Region.of(this.upload.region))
-      clientBuilder.region(Region.of(this.upload.region))
-      clientBuilder.forcePathStyle(this.upload.pathStyle)
-      clientBuilder.endpointOverride(this.upload.endpoint)
-
-      val strategy =
-        AwsRetryStrategy.standardRetryStrategy()
-          .toBuilder()
-          .maxAttempts(5)
-          .build()
-
-      clientBuilder.overrideConfiguration { o -> o.retryStrategy(strategy) }
-
-      return clientBuilder.build().use { c ->
-        this.s3client = this.resources.add(c)
-        if (this.upload.size >= this.multipartThreshold) {
-          this.executeUploadMultiPart(c)
-        } else {
-          this.executeUploadSimple(c)
-        }
+      if (this.upload.size >= this.multipartThreshold) {
+        this.executeUploadMultiPart(client)
+      } else {
+        this.executeUploadSimple(client)
       }
     } catch (e: Throwable) {
       this.upload.onError(e)
       throw e
     } finally {
       this.done.set(true)
-      this.executor.shutdown()
-      this.executor.awaitTermination(5L, TimeUnit.SECONDS)
+      this.closeStreams()
+      try {
+        this.resources.close()
+      } catch (e: Throwable) {
+        this.logger.debug("Failed to close upload resources: ", e)
+      }
     }
+  }
+
+  private data class RemoteObject(
+    val size: Long,
+    val sha256: String?
+  )
+
+  private fun headObjectOrNull(
+    client: S3Client
+  ): RemoteObject? {
+    this.logDetail("Fetching remote content hash.")
+    val head =
+      HeadObjectRequest.builder()
+        .bucket(this.upload.bucket)
+        .key(this.upload.path)
+        .build()
+
+    return try {
+      val response = client.headObject(head)
+      val remoteSize = response.contentLength()
+      val remoteHash = fixMetadataCase(response)[this.exfilacSHA256Header]
+      this.logDetail("Remote content hash: $remoteHash")
+      RemoteObject(size = remoteSize, sha256 = remoteHash)
+    } catch (_: NoSuchKeyException) {
+      this.logDetail("Remote file does not exist.")
+      null
+    }
+  }
+
+  private fun remoteMatches(
+    remote: RemoteObject?,
+    contentSHA256: String
+  ): Boolean {
+    if (remote == null) {
+      return false
+    }
+    if (remote.sha256 == contentSHA256 && this.upload.size == remote.size) {
+      this.logDetail("Hashes and size match, no upload is required.")
+      return true
+    }
+    this.logDetail("Remote size: ${remote.size}, local size: ${this.upload.size}")
+    return false
   }
 
   private fun executeUploadSimple(
     client: S3Client
   ) {
+    val remote = this.headObjectOrNull(client)
+
     this.logDetail("Calculating local content hash.")
     val contentSHA256 = this.localDigests(listOf()).sha256
     this.logDetail("Local content hash: $contentSHA256")
 
-    if (!this.isUploadNecessary(client, contentSHA256, beforeUpload = true)) {
+    if (this.remoteMatches(remote, contentSHA256)) {
+      this.upload.onFileVerified(contentSHA256)
+      this.upload.onFileSkipped()
       return
+    }
+
+    if (remote == null) {
+      this.upload.onInformativeEvent("Remote file does not exist. Upload is required.")
+    } else {
+      this.upload.onInformativeEvent("Remote file has a different size or hash. Upload is required.")
     }
 
     val metadata =
@@ -184,27 +196,55 @@ class EFS3AMZUpload(
         .build()
 
     this.upload.onInformativeEvent("Uploading file.")
-    try {
-      client.putObject(put, this.requestBodyOf(0L, this.upload.size))
-    } finally {
-      this.closeStreams()
+    this.withStreamSupervisor {
+      try {
+        client.putObject(put, this.requestBodyOf(0L, this.upload.size))
+      } finally {
+        this.closeStreams()
+      }
     }
 
-    if (this.isUploadNecessary(client, contentSHA256, beforeUpload = false)) {
+    val verifiedRemote = this.headObjectOrNull(client)
+    if (!this.remoteMatches(verifiedRemote, contentSHA256)) {
       throw IOException("After uploading, the size or hash does not match!")
     }
 
     this.logDetail("Uploading completed.")
+    this.upload.onFileVerified(contentSHA256)
     this.upload.onFileSuccessfullyUploaded()
   }
 
   /*
-   * The stream supervisor function. This runs on a dedicated thread and periodically examines
-   * the current stream to see how much data is being transferred.
+   * Start the stream supervisor thread only while network upload bytes are actually moving, so
+   * skipped files spawn no threads.
    */
 
-  private fun executeStreamSupervisor() {
-    while (!this.done.get()) {
+  private fun <T> withStreamSupervisor(
+    block: () -> T
+  ): T {
+    val supervisorDone = AtomicBoolean(false)
+    val executor =
+      Executors.newSingleThreadExecutor { r ->
+        val thread = Thread(r)
+        thread.name = "com.io7m.exfilac.s3.upload_supervisor[${thread.id}]"
+        thread.priority = Thread.MIN_PRIORITY
+        thread
+      }
+
+    executor.execute { this.executeStreamSupervisor(supervisorDone) }
+    try {
+      return block()
+    } finally {
+      supervisorDone.set(true)
+      executor.shutdownNow()
+      executor.awaitTermination(5L, TimeUnit.SECONDS)
+    }
+  }
+
+  private fun executeStreamSupervisor(
+    supervisorDone: AtomicBoolean
+  ) {
+    while (!supervisorDone.get() && !this.done.get() && !Thread.currentThread().isInterrupted) {
       val stream = this.streamSupervised.get()
       if (stream != null) {
         try {
@@ -226,54 +266,11 @@ class EFS3AMZUpload(
 
       try {
         Thread.sleep(100L)
-      } catch (e: InterruptedException) {
+      } catch (_: InterruptedException) {
         Thread.currentThread().interrupt()
+        return
       }
     }
-  }
-
-  /*
-   * Every file is checked against the bucket on every run, and most are already there, so the
-   * steps of the check only go to the log. A file that has to be uploaded gets an event that
-   * says why.
-   */
-
-  private fun isUploadNecessary(
-    client: S3Client,
-    contentSHA256: String,
-    beforeUpload: Boolean
-  ): Boolean {
-    try {
-      this.logDetail("Fetching remote content hash.")
-      val head =
-        HeadObjectRequest.builder()
-          .bucket(this.upload.bucket)
-          .key(this.upload.path)
-          .build()
-
-      val response = client.headObject(head)
-      val remoteSize = response.contentLength()
-      val remoteHash = fixMetadataCase(response)[this.exfilacSHA256Header]
-      this.logDetail("Remote content hash: $remoteHash")
-      if (remoteHash == contentSHA256 && this.upload.size == remoteSize) {
-        this.logDetail("Hashes and size match, no upload is required.")
-        if (beforeUpload) {
-          this.upload.onFileSkipped()
-        }
-        return false
-      }
-      this.logDetail("Remote size: $remoteSize, local size: ${this.upload.size}")
-      if (beforeUpload) {
-        this.upload.onInformativeEvent("Remote file has a different size or hash. Upload is required.")
-      }
-    } catch (e: NoSuchKeyException) {
-      if (beforeUpload) {
-        this.upload.onInformativeEvent("Remote file does not exist. Upload is required.")
-      } else {
-        this.logDetail("Remote file does not exist.")
-      }
-    }
-    return true
   }
 
   private fun logDetail(
@@ -299,9 +296,9 @@ class EFS3AMZUpload(
   )
 
   /*
-   * Read the file once for its SHA-256 and, given the parts of a multi-part upload, the MD5 of
-   * each part. The file must still have the size it was listed with; a file that changed since
-   * then fails here and is uploaded on a later run.
+   * Read the file once for its SHA-256 and, when part ranges are requested, the MD5 of each part.
+   * The file must still have the size it was listed with; a file that changed since then fails
+   * here and is uploaded on a later run.
    */
 
   private fun localDigests(
@@ -445,15 +442,41 @@ class EFS3AMZUpload(
         maximumChunkCount = this.maximumChunkCount
       )
 
-    this.logDetail("Calculating local content hash.")
-    val local = this.localDigests(chunks)
-    this.logDetail("Local content hash: ${local.sha256}")
+    val remote = this.headObjectOrNull(client)
+    val unfinished: List<EFS3AMZResumption.ExistingUpload>
+    val local: LocalDigests
 
-    if (!this.isUploadNecessary(client, local.sha256, beforeUpload = true)) {
-      return
+    if (remote == null || remote.size != this.upload.size) {
+      if (remote == null) {
+        this.upload.onInformativeEvent("Remote file does not exist. Upload is required.")
+      } else {
+        this.logDetail("Remote size: ${remote.size}, local size: ${this.upload.size}")
+        this.upload.onInformativeEvent("Remote file has a different size or hash. Upload is required.")
+      }
+      unfinished = this.unfinishedUploads(client)
+      this.logDetail("Calculating local content hash.")
+      local = this.localDigests(if (unfinished.isEmpty()) listOf() else chunks)
+      this.logDetail("Local content hash: ${local.sha256}")
+    } else {
+      this.logDetail("Calculating local content hash.")
+      val shaOnly = this.localDigests(listOf())
+      this.logDetail("Local content hash: ${shaOnly.sha256}")
+
+      if (this.remoteMatches(remote, shaOnly.sha256)) {
+        this.upload.onFileVerified(shaOnly.sha256)
+        this.upload.onFileSkipped()
+        return
+      }
+
+      this.upload.onInformativeEvent("Remote file has a different size or hash. Upload is required.")
+      unfinished = this.unfinishedUploads(client)
+      local = if (unfinished.isEmpty()) {
+        shaOnly
+      } else {
+        this.localDigests(chunks)
+      }
     }
 
-    val unfinished = this.unfinishedUploads(client)
     val resumption = EFS3AMZResumption.choose(chunks, local.partMD5s, unfinished)
     val completedParts = mutableMapOf<Int, CompletedPart>()
     val uploadId: String
@@ -493,36 +516,38 @@ class EFS3AMZUpload(
         .sumOf { c -> c.chunkSize }
 
     try {
-      for (chunk in chunks) {
-        if (completedParts.containsKey(chunk.partNumber)) {
-          continue
-        }
-
-        this.upload.onInformativeEvent(
-          "Uploading part ${chunk.partNumber} of ${chunks.size} (Size ${chunk.chunkSize})…"
-        )
-        val uploadPartResponse =
-          try {
-            client.uploadPart(
-              UploadPartRequest.builder()
-                .bucket(this.upload.bucket)
-                .contentLength(chunk.chunkSize)
-                .key(this.upload.path)
-                .partNumber(chunk.partNumber)
-                .uploadId(uploadId)
-                .build(),
-              this.requestBodyOf(chunk.chunkOffset, chunk.chunkSize)
-            )
-          } finally {
-            this.closeStreams()
+      this.withStreamSupervisor {
+        for (chunk in chunks) {
+          if (completedParts.containsKey(chunk.partNumber)) {
+            continue
           }
 
-        completedParts[chunk.partNumber] =
-          CompletedPart.builder()
-            .partNumber(chunk.partNumber)
-            .eTag(uploadPartResponse.eTag())
-            .build()
-        this.octetsCompleted += chunk.chunkSize
+          this.upload.onInformativeEvent(
+            "Uploading part ${chunk.partNumber} of ${chunks.size} (Size ${chunk.chunkSize})…"
+          )
+          val uploadPartResponse =
+            try {
+              client.uploadPart(
+                UploadPartRequest.builder()
+                  .bucket(this.upload.bucket)
+                  .contentLength(chunk.chunkSize)
+                  .key(this.upload.path)
+                  .partNumber(chunk.partNumber)
+                  .uploadId(uploadId)
+                  .build(),
+                this.requestBodyOf(chunk.chunkOffset, chunk.chunkSize)
+              )
+            } finally {
+              this.closeStreams()
+            }
+
+          completedParts[chunk.partNumber] =
+            CompletedPart.builder()
+              .partNumber(chunk.partNumber)
+              .eTag(uploadPartResponse.eTag())
+              .build()
+          this.octetsCompleted += chunk.chunkSize
+        }
       }
 
       this.upload.onInformativeEvent("Completing multi-part upload…")
@@ -544,7 +569,8 @@ class EFS3AMZUpload(
       throw e
     }
 
-    if (this.isUploadNecessary(client, local.sha256, beforeUpload = false)) {
+    val verifiedRemote = this.headObjectOrNull(client)
+    if (!this.remoteMatches(verifiedRemote, local.sha256)) {
       throw IOException("After uploading, the size or hash does not match!")
     }
 
@@ -560,6 +586,7 @@ class EFS3AMZUpload(
     }
 
     this.logDetail("Uploading completed.")
+    this.upload.onFileVerified(local.sha256)
     this.upload.onFileSuccessfullyUploaded()
   }
 
@@ -646,6 +673,7 @@ class EFS3AMZUpload(
 
   override fun close() {
     this.done.set(true)
+    this.closeStreams()
 
     try {
       this.resources.close()

@@ -22,6 +22,7 @@ import com.io7m.exfilac.core.EFBucketConfiguration
 import com.io7m.exfilac.core.EFBucketName
 import com.io7m.exfilac.core.EFBucketReferenceName
 import com.io7m.exfilac.core.EFDeviceSource
+import com.io7m.exfilac.core.EFMediaPathMatcher
 import com.io7m.exfilac.core.EFNetworkStatus
 import com.io7m.exfilac.core.EFRegion
 import com.io7m.exfilac.core.EFSecretKey
@@ -33,6 +34,7 @@ import com.io7m.exfilac.core.EFUploadReasonManual
 import com.io7m.exfilac.core.EFUploadReasonTime
 import com.io7m.exfilac.core.EFUploadReasonTrigger
 import com.io7m.exfilac.core.EFUploadSchedule
+import com.io7m.exfilac.core.EFUploadStatusSucceeded
 import com.io7m.exfilac.core.EFUploadTrigger
 import com.io7m.exfilac.core.ExfilacFactory
 import com.io7m.exfilac.core.ExfilacType
@@ -47,10 +49,12 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
+import org.sqlite.SQLiteDataSource
 import java.net.URI
 import java.nio.file.Path
 import java.time.Duration
 import java.util.Optional
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class ExfilacTest {
@@ -69,7 +73,9 @@ class ExfilacTest {
 
   @AfterEach
   fun tearDown() {
-    this.e.close()
+    if (this::e.isInitialized) {
+      this.e.close()
+    }
   }
 
   @Test
@@ -1112,6 +1118,261 @@ class ExfilacTest {
     this.e.uploadStartAllAsNecessary(EFUploadReasonTime).get()
     this.e.uploadViewSelect(upload.name, uploadId = null).get()
     assertEquals(Optional.empty<EFUploadRecord>(), this.e.uploadViewRecord.get())
+  }
+
+  @Test
+  @Timeout(value = 20L, unit = TimeUnit.SECONDS)
+  fun testLastRunPersistsAcrossRestart() {
+    this.e = this.openAndWait()
+    this.e.networkStatusSet(EFNetworkStatus.NETWORK_STATUS_WIFI)
+
+    val bucket = EFBucketConfiguration(
+      EFBucketReferenceName("bucket"),
+      EFBucketName("bucket"),
+      EFRegion("us-east-1"),
+      EFAccessKey("aaaa"),
+      EFSecretKey("bbbb"),
+      EFBucketAccessStyle.PATH_STYLE,
+      URI.create("http://localhost")
+    )
+    val upload = EFUploadConfiguration(
+      EFUploadName("upload"),
+      EFDeviceSource(URI.create("content://xyz")),
+      EFBucketReferenceName("bucket"),
+      EFUploadPolicy(
+        EFUploadSchedule.EVERY_HOUR,
+        setOf()
+      )
+    )
+
+    this.e.bucketEditConfirm(bucket).get()
+    this.e.uploadEditConfirm(upload).get()
+
+    val firstLatch = CountDownLatch(1)
+    this.e.uploadStatus.subscribe { _, _ ->
+      if (this.e.uploadStatus(upload.name) is EFUploadStatusSucceeded) {
+        firstLatch.countDown()
+      }
+    }.use {
+      this.e.uploadStartAllAsNecessary(EFUploadReasonTime).get()
+      assertTrue(firstLatch.await(5L, TimeUnit.SECONDS))
+    }
+    assertEquals(1, this.countUploadRecords(upload.name))
+    this.e.close()
+
+    this.e = this.openAndWait()
+    this.e.networkStatusSet(EFNetworkStatus.NETWORK_STATUS_WIFI)
+    this.e.uploadStartAllAsNecessary(EFUploadReasonTime).get()
+    Thread.sleep(150L)
+    assertEquals(1, this.countUploadRecords(upload.name))
+
+    EFClockMock.timeNow = EFClockMock.timeNow.plusMinutes(61L)
+    val secondLatch = CountDownLatch(1)
+    this.e.uploadStatus.subscribe { _, _ ->
+      if (this.e.uploadStatus(upload.name) is EFUploadStatusSucceeded) {
+        secondLatch.countDown()
+      }
+    }.use {
+      this.e.uploadStartAllAsNecessary(EFUploadReasonTime).get()
+      assertTrue(secondLatch.await(5L, TimeUnit.SECONDS))
+    }
+    assertEquals(2, this.countUploadRecords(upload.name))
+  }
+
+  @Test
+  @Timeout(value = 20L, unit = TimeUnit.SECONDS)
+  fun testPhotoTriggersCoalesceIntoOneRun() {
+    this.e = this.openAndWait()
+    this.e.networkStatusSet(EFNetworkStatus.NETWORK_STATUS_WIFI)
+    this.e.uploadStartAllSetDelayMaximum(Duration.ofMillis(40L))
+
+    val bucket = EFBucketConfiguration(
+      EFBucketReferenceName("bucket"),
+      EFBucketName("bucket"),
+      EFRegion("us-east-1"),
+      EFAccessKey("aaaa"),
+      EFSecretKey("bbbb"),
+      EFBucketAccessStyle.PATH_STYLE,
+      URI.create("http://localhost")
+    )
+    val upload = EFUploadConfiguration(
+      EFUploadName("upload"),
+      EFDeviceSource(URI.create("content://xyz")),
+      EFBucketReferenceName("bucket"),
+      EFUploadPolicy(
+        EFUploadSchedule.ONLY_ON_TRIGGERS,
+        setOf(EFUploadTrigger.TRIGGER_WHEN_PHOTO_TAKEN)
+      )
+    )
+
+    this.e.bucketEditConfirm(bucket).get()
+    this.e.uploadEditConfirm(upload).get()
+
+    val latch = CountDownLatch(1)
+    this.e.uploadStatus.subscribe { _, _ ->
+      if (this.e.uploadStatus(upload.name) is EFUploadStatusSucceeded) {
+        latch.countDown()
+      }
+    }.use {
+      val reason = EFUploadReasonTrigger(EFUploadTrigger.TRIGGER_WHEN_PHOTO_TAKEN)
+      repeat(5) {
+        this.e.uploadStartAllAsNecessary(reason).get()
+      }
+      assertTrue(latch.await(5L, TimeUnit.SECONDS))
+      Thread.sleep(120L)
+    }
+
+    assertEquals(1, this.countUploadRecords(upload.name))
+  }
+
+  @Test
+  @Timeout(value = 20L, unit = TimeUnit.SECONDS)
+  fun testUploadStartMatchingAsNecessaryFiltersUploads() {
+    this.e = this.openAndWait()
+    this.e.networkStatusSet(EFNetworkStatus.NETWORK_STATUS_WIFI)
+
+    val bucket = EFBucketConfiguration(
+      EFBucketReferenceName("bucket"),
+      EFBucketName("bucket"),
+      EFRegion("us-east-1"),
+      EFAccessKey("aaaa"),
+      EFSecretKey("bbbb"),
+      EFBucketAccessStyle.PATH_STYLE,
+      URI.create("http://localhost")
+    )
+    val uploadA = EFUploadConfiguration(
+      EFUploadName("upload-a"),
+      EFDeviceSource(URI.create("content://xyz/a")),
+      EFBucketReferenceName("bucket"),
+      EFUploadPolicy(
+        EFUploadSchedule.ONLY_ON_TRIGGERS,
+        setOf(EFUploadTrigger.TRIGGER_WHEN_PHOTO_TAKEN)
+      )
+    )
+    val uploadB = EFUploadConfiguration(
+      EFUploadName("upload-b"),
+      EFDeviceSource(URI.create("content://xyz/b")),
+      EFBucketReferenceName("bucket"),
+      EFUploadPolicy(
+        EFUploadSchedule.ONLY_ON_TRIGGERS,
+        setOf(EFUploadTrigger.TRIGGER_WHEN_PHOTO_TAKEN)
+      )
+    )
+
+    this.e.bucketEditConfirm(bucket).get()
+    this.e.uploadEditConfirm(uploadA).get()
+    this.e.uploadEditConfirm(uploadB).get()
+
+    val latch = CountDownLatch(1)
+    this.e.uploadStatus.subscribe { _, _ ->
+      if (this.e.uploadStatus(uploadA.name) is EFUploadStatusSucceeded) {
+        latch.countDown()
+      }
+    }.use {
+      this.e.uploadStartMatchingAsNecessary(
+        EFUploadReasonTrigger(EFUploadTrigger.TRIGGER_WHEN_PHOTO_TAKEN)
+      ) { u -> u.name == uploadA.name }.get()
+      assertTrue(latch.await(5L, TimeUnit.SECONDS))
+    }
+
+    assertEquals(1, this.countUploadRecords(uploadA.name))
+    assertEquals(0, this.countUploadRecords(uploadB.name))
+  }
+
+  @Test
+  @Timeout(value = 10L, unit = TimeUnit.SECONDS)
+  fun testUploadIndexClearEmptiesUploadedFiles() {
+    this.e = this.openAndWait()
+
+    val bucket = EFBucketConfiguration(
+      EFBucketReferenceName("bucket"),
+      EFBucketName("bucket"),
+      EFRegion("us-east-1"),
+      EFAccessKey("aaaa"),
+      EFSecretKey("bbbb"),
+      EFBucketAccessStyle.PATH_STYLE,
+      URI.create("http://localhost")
+    )
+    val upload = EFUploadConfiguration(
+      EFUploadName("upload"),
+      EFDeviceSource(URI.create("content://xyz")),
+      EFBucketReferenceName("bucket"),
+      EFUploadPolicy(EFUploadSchedule.ONLY_MANUALLY, setOf())
+    )
+
+    this.e.bucketEditConfirm(bucket).get()
+    this.e.uploadEditConfirm(upload).get()
+
+    val ds = SQLiteDataSource()
+    ds.url = "jdbc:sqlite:${this.database}"
+    ds.connection.use { c ->
+      c.createStatement().use { st ->
+        st.execute(
+          """
+          INSERT INTO uploaded_files (
+            uploaded_file_upload_name,
+            uploaded_file_path,
+            uploaded_file_bucket_endpoint,
+            uploaded_file_bucket_name,
+            uploaded_file_source_uri,
+            uploaded_file_size,
+            uploaded_file_last_modified,
+            uploaded_file_sha256,
+            uploaded_file_verified_at
+          ) VALUES ('upload', 'DCIM/a.jpg', 'http://localhost', 'bucket', 'content://xyz', 10, 1000, 'sha', 2000)
+          """.trimIndent()
+        )
+      }
+    }
+    assertEquals(1, this.countUploadedFiles())
+
+    this.e.uploadIndexClear().get()
+    assertEquals(0, this.countUploadedFiles())
+  }
+
+  @Test
+  @Timeout(value = 10L, unit = TimeUnit.SECONDS)
+  fun testMediaPathMatcher() {
+    val dcim = URI.create("content://com.android.externalstorage.documents/tree/primary%3ADCIM")
+    val camera = URI.create("content://com.android.externalstorage.documents/tree/primary%3ADCIM%2FCamera")
+    val root = URI.create("content://com.android.externalstorage.documents/tree/primary%3A")
+    val sdCard = URI.create("content://com.android.externalstorage.documents/tree/1234-5678%3ADCIM")
+
+    assertTrue(EFMediaPathMatcher.matchesTreeUri(dcim, "DCIM/Camera/PXL_1.jpg"))
+    assertTrue(EFMediaPathMatcher.matchesTreeUri(dcim, "dcim/"))
+    assertFalse(EFMediaPathMatcher.matchesTreeUri(dcim, "DCIM2/a.jpg"))
+    assertFalse(EFMediaPathMatcher.matchesTreeUri(dcim, "Pictures/a.jpg"))
+    assertTrue(EFMediaPathMatcher.matchesTreeUri(camera, "DCIM/Camera/PXL_1.jpg"))
+    assertFalse(EFMediaPathMatcher.matchesTreeUri(camera, "DCIM/Screenshots/s.png"))
+    assertTrue(EFMediaPathMatcher.matchesTreeUri(root, "Pictures/a.jpg"))
+    assertTrue(EFMediaPathMatcher.matchesTreeUri(sdCard, "Pictures/a.jpg"))
+  }
+
+  private fun countUploadRecords(name: EFUploadName): Int {
+    val ds = SQLiteDataSource()
+    ds.url = "jdbc:sqlite:${this.database}"
+    ds.connection.use { c ->
+      c.prepareStatement("SELECT COUNT(*) FROM upload_records WHERE upload_name = ?").use { ps ->
+        ps.setString(1, name.value)
+        ps.executeQuery().use { rs ->
+          assertTrue(rs.next())
+          return rs.getInt(1)
+        }
+      }
+    }
+  }
+
+  private fun countUploadedFiles(): Int {
+    val ds = SQLiteDataSource()
+    ds.url = "jdbc:sqlite:${this.database}"
+    ds.connection.use { c ->
+      c.createStatement().use { st ->
+        st.executeQuery("SELECT COUNT(*) FROM uploaded_files").use { rs ->
+          assertTrue(rs.next())
+          return rs.getInt(1)
+        }
+      }
+    }
   }
 
   private fun openAndWait(): ExfilacType {

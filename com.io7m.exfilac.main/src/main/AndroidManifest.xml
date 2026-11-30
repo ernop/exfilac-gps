@@ -7,6 +7,7 @@
   <uses-permission android:name="android.permission.INTERNET" />
 
   <!-- Required to allow the application to *read* the network state. -->
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 
   <!-- Required to allow the application to start on boot. -->

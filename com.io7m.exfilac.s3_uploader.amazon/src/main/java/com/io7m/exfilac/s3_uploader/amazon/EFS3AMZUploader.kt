@@ -17,9 +17,75 @@
 package com.io7m.exfilac.s3_uploader.amazon
 
 import com.io7m.exfilac.clock.api.EFClockServiceType
+import com.io7m.exfilac.s3_uploader.api.EFS3SessionConfiguration
+import com.io7m.exfilac.s3_uploader.api.EFS3SessionType
 import com.io7m.exfilac.s3_uploader.api.EFS3UploadRequest
 import com.io7m.exfilac.s3_uploader.api.EFS3UploadType
 import com.io7m.exfilac.s3_uploader.api.EFS3UploaderType
+import com.io7m.peixoto.sdk.software.amazon.awssdk.auth.credentials.AwsBasicCredentials
+import com.io7m.peixoto.sdk.software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
+import com.io7m.peixoto.sdk.software.amazon.awssdk.awscore.retry.AwsRetryStrategy
+import com.io7m.peixoto.sdk.software.amazon.awssdk.http.SdkHttpClient
+import com.io7m.peixoto.sdk.software.amazon.awssdk.http.apache.ApacheHttpClient
+import com.io7m.peixoto.sdk.software.amazon.awssdk.regions.Region
+import com.io7m.peixoto.sdk.software.amazon.awssdk.services.s3.S3Client
+import java.net.URI
+import java.time.Duration
+
+internal class EFS3AMZClientHandle(
+  private val httpClient: SdkHttpClient,
+  val client: S3Client
+) : AutoCloseable {
+  override fun close() {
+    try {
+      this.client.close()
+    } finally {
+      this.httpClient.close()
+    }
+  }
+}
+
+internal fun createS3ClientHandle(
+  accessKey: String,
+  secretKey: String,
+  region: String,
+  endpoint: URI,
+  pathStyle: Boolean
+): EFS3AMZClientHandle {
+  val credentials =
+    StaticCredentialsProvider.create(
+      AwsBasicCredentials.create(accessKey, secretKey)
+    )
+
+  val httpClient =
+    ApacheHttpClient.builder()
+      .connectionTimeout(Duration.ofSeconds(60L))
+      .socketTimeout(Duration.ofSeconds(60L))
+      .build()
+
+  try {
+    val strategy =
+      AwsRetryStrategy.standardRetryStrategy()
+        .toBuilder()
+        .maxAttempts(5)
+        .build()
+
+    val client =
+      S3Client.builder()
+        .credentialsProvider(credentials)
+        .httpClient(httpClient)
+        .region(Region.of(region))
+        .forcePathStyle(pathStyle)
+        .endpointOverride(endpoint)
+        .overrideConfiguration { o -> o.retryStrategy(strategy) }
+        .build()
+
+    return EFS3AMZClientHandle(httpClient, client)
+  } catch (e: Throwable) {
+    httpClient.close()
+    throw e
+  }
+}
 
 class EFS3AMZUploader : EFS3UploaderType {
 
@@ -28,6 +94,32 @@ class EFS3AMZUploader : EFS3UploaderType {
     clock: EFClockServiceType
   ): EFS3UploadType {
     return EFS3AMZUpload(upload, clock)
+  }
+
+  override fun openSession(
+    configuration: EFS3SessionConfiguration
+  ): EFS3SessionType {
+    val handle =
+      createS3ClientHandle(
+        accessKey = configuration.accessKey,
+        secretKey = configuration.secretKey,
+        region = configuration.region,
+        endpoint = configuration.endpoint,
+        pathStyle = configuration.pathStyle
+      )
+
+    return object : EFS3SessionType {
+      override fun create(
+        upload: EFS3UploadRequest,
+        clock: EFClockServiceType
+      ): EFS3UploadType {
+        return EFS3AMZUpload(upload, clock, sharedClient = handle.client)
+      }
+
+      override fun close() {
+        handle.close()
+      }
+    }
   }
 
   override fun description(): String {
